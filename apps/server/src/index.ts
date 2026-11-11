@@ -12,23 +12,10 @@ import { scheduleDistillationJobs } from "./services/distillation/scheduler";
 import { logAction } from "./utils/actionLogger";
 import { startLogCleanupWorker } from "./utils/logCleanup";
 import { loadDbConfig } from "./db/config";
+import { parseTrustProxy } from "./utils/ipAcl";
 
 const envPath = process.cwd().endsWith("server") ? "../../.env" : ".env";
 dotenv.config({ path: envPath, quiet: true });
-
-function parseTrustProxy(rawValue?: string): boolean | string | string[] {
-  if (!rawValue) return false;
-  const trimmed = rawValue.trim();
-  if (!trimmed) return false;
-  const lower = trimmed.toLowerCase();
-  if (lower === "true" || lower === "1") return true;
-  if (lower === "false" || lower === "0") return false;
-  const parts = trimmed
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return parts.length === 1 ? parts[0] : parts;
-}
 
 const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || "127.0.0.1";

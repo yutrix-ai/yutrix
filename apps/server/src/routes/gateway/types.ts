@@ -3,6 +3,7 @@ import type {
   ResponsesRequestMeta,
   ResponsesStreamState,
 } from "./responsesAdapter";
+import type { CachedUserAuthRow } from "../../utils/userAuthCache";
 
 /**
  * Auth context produced by API key extraction & validation.
@@ -19,6 +20,7 @@ export interface AuthContext {
   };
   userId: string;
   isSystemKey: boolean;
+  ownerUser?: CachedUserAuthRow | null;
 }
 
 /**

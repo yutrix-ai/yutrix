@@ -10,7 +10,7 @@ import {
   testProviderSchema,
   runSingleTest
 } from "../services/providerService";
-import { hasSameUrlOrigin, validateOutboundUrl } from "../utils/ssrfGuard";
+import { validateOutboundUrl } from "../utils/ssrfGuard";
 
 export const listProviders = async (request: FastifyRequest, reply: FastifyReply) => {
       const list = await db.select().from(providers);
@@ -90,23 +90,6 @@ export const testProvider = async (request: FastifyRequest, reply: FastifyReply)
         }
 
         if (!finalApiKey || isMaskedApiKey(finalApiKey)) {
-          const openaiOriginChanged =
-            !!openaiBaseUrl &&
-            !hasSameUrlOrigin(openaiBaseUrl, existingProvider.openaiBaseUrl);
-          const anthropicOriginChanged =
-            !!anthropicBaseUrl &&
-            !hasSameUrlOrigin(anthropicBaseUrl, existingProvider.anthropicBaseUrl);
-          const proxyChanged =
-            upstreamProxyUrl !== undefined &&
-            (upstreamProxyUrl || "").trim() !==
-              (existingProvider.upstreamProxyUrl || "").trim();
-
-          if (openaiOriginChanged || anthropicOriginChanged || proxyChanged) {
-            return reply.code(400).send({
-              error: "修改供应商地址或代理地址时必须重新输入完整 API Key",
-            });
-          }
-
           const existingKeys = await db.select().from(providerApiKeys).where(and(eq(providerApiKeys.providerId, providerId), eq(providerApiKeys.status, 'active')));
           if (existingKeys.length > 0) {
             existingKeys.sort((a, b) => a.id.localeCompare(b.id));

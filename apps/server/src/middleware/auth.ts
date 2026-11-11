@@ -1,8 +1,7 @@
 import crypto from "crypto";
 import { FastifyRequest, FastifyReply } from "fastify";
-import { eq } from "drizzle-orm";
-import { db, isDbInitialized } from "../db";
-import { users } from "../db/schema";
+import { isDbInitialized } from "../db";
+import { getCachedUserAuth } from "../utils/userAuthCache";
 
 export function getPasswordSignature(passwordHash: string): string {
   return crypto
@@ -34,22 +33,11 @@ async function verifyActiveSessionUser(
     return false;
   }
 
-  const rows = await db
-    .select({
-      id: users.id,
-      username: users.username,
-      role: users.role,
-      status: users.status,
-      passwordHash: users.passwordHash,
-    })
-    .from(users)
-    .where(eq(users.id, tokenUser.id));
-
-  if (rows.length === 0) {
+  const dbUser = await getCachedUserAuth(tokenUser.id);
+  if (!dbUser) {
     return false;
   }
 
-  const dbUser = rows[0];
   if (dbUser.status !== "active") {
     return false;
   }

@@ -51,13 +51,32 @@ export function decryptText(encryptedText: string): string {
     const authTag = Buffer.from(parts[1], "hex");
     const encrypted = parts[2];
 
-    const decipher = crypto.createDecipheriv(algorithm, getSecret(), iv);
-    decipher.setAuthTag(authTag);
+    try {
+      const decipher = crypto.createDecipheriv(algorithm, getSecret(), iv);
+      decipher.setAuthTag(authTag);
 
-    let decrypted = decipher.update(encrypted, "hex", "utf8");
-    decrypted += decipher.final("utf8");
-
-    return decrypted;
+      let decrypted = decipher.update(encrypted, "hex", "utf8");
+      decrypted += decipher.final("utf8");
+      return decrypted;
+    } catch (primaryErr) {
+      // Non-production read-only compatibility fallback for legacy local dev SQLite DBs
+      if (process.env.NODE_ENV !== "production") {
+        const legacyDevKey = crypto
+          .createHash("sha256")
+          .update("dev_secret_key_which_is_32_bytes_!")
+          .digest();
+        const fallbackDecipher = crypto.createDecipheriv(
+          algorithm,
+          legacyDevKey,
+          iv,
+        );
+        fallbackDecipher.setAuthTag(authTag);
+        let decrypted = fallbackDecipher.update(encrypted, "hex", "utf8");
+        decrypted += fallbackDecipher.final("utf8");
+        return decrypted;
+      }
+      throw primaryErr;
+    }
   } catch (error) {
     console.error("Failed to decrypt text:", error);
     return "";

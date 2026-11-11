@@ -121,27 +121,6 @@ export const proxyHandler = async (request: FastifyRequest, reply: FastifyReply)
 
     const { endpoint, route, modelProfile } = routeResult;
 
-    if (endpoint.maxBodyMb && endpoint.maxBodyMb > 0) {
-      const maxBytes = endpoint.maxBodyMb * 1024 * 1024;
-      const contentLengthHeader = Number(request.headers["content-length"] || 0);
-      const actualBytes =
-        contentLengthHeader > 0
-          ? contentLengthHeader
-          : Buffer.byteLength(JSON.stringify(rawBody));
-      if (actualBytes > maxBytes) {
-        return reply
-          .code(413)
-          .send(
-            formatError(
-              incomingProtocol,
-              413,
-              `请求体大小超过该路由限制 (${endpoint.maxBodyMb} MB)`,
-              "payload_too_large",
-            ),
-          );
-      }
-    }
-
     // --- 3. Authorization ---
     const authzResult = await checkRouteAuthorization(
       authCtx.userId,
@@ -150,6 +129,7 @@ export const proxyHandler = async (request: FastifyRequest, reply: FastifyReply)
       incomingProtocol,
       reply,
       request,
+      authCtx.ownerUser,
     );
     if (!authzResult) return;
 

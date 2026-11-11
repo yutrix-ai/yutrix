@@ -3,12 +3,12 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { eq, and, inArray } from "drizzle-orm";
 import { db } from "../../db";
 import {
-  users,
   userGroupMembers,
   routeAuthorizations,
   userRouteOverrides,
   providerModels,
 } from "../../db/schema";
+import { getCachedUserAuth, type CachedUserAuthRow } from "../../utils/userAuthCache";
 import { logAction } from "../../utils/actionLogger";
 import { formatError } from "../../utils/gatewayError";
 import { getClientIp, isClientIpAllowed, isUnrestrictedIpAcl } from "../../utils/ipAcl";
@@ -36,12 +36,14 @@ export async function checkRouteAuthorization(
   incomingProtocol: string,
   reply: FastifyReply,
   request: FastifyRequest,
+  preloadedUser?: CachedUserAuthRow | null,
 ): Promise<{ username?: string; userRole: string; clientIp: string } | null> {
-  const userList = await db.select().from(users).where(eq(users.id, userId));
+  const userRecord =
+    preloadedUser !== undefined ? preloadedUser : await getCachedUserAuth(userId);
   if (
     apiKeyRecord.id !== "system" &&
-    userList.length > 0 &&
-    userList[0].status !== "active"
+    userRecord &&
+    userRecord.status !== "active"
   ) {
     reply
       .code(403)
@@ -55,8 +57,8 @@ export async function checkRouteAuthorization(
       );
     return null;
   }
-  const username = userList.length > 0 ? userList[0].username : undefined;
-  const userRole = userList.length > 0 ? userList[0].role : "user";
+  const username = userRecord ? userRecord.username : undefined;
+  const userRole = userRecord ? userRecord.role : "user";
   const clientIp = getClientIp(request);
 
   if (!isUnrestrictedIpAcl(route.ipWhitelist) && !isClientIpAllowed(clientIp, route.ipWhitelist)) {

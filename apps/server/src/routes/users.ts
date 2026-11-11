@@ -5,6 +5,7 @@ import { eq, and, ne, sql } from "drizzle-orm";
 import crypto from "crypto";
 import { z } from "zod";
 import { requireAdmin } from "../middleware/auth";
+import { invalidateUserAuthCache } from "../utils/userAuthCache";
 import { getQueryDateRange } from "../utils/timeRange";
 import bcrypt from "bcryptjs";
 import { strongPasswordSchema } from "../utils/password";
@@ -180,6 +181,7 @@ export default async function (fastify: FastifyInstance) {
         .update(users)
         .set({ ...updateData, updatedAt: new Date() })
         .where(eq(users.id, id));
+      invalidateUserAuthCache(id);
 
       return { success: true };
     }
@@ -205,6 +207,7 @@ export default async function (fastify: FastifyInstance) {
         .update(users)
         .set({ passwordHash, updatedAt: new Date() })
         .where(eq(users.id, id));
+      invalidateUserAuthCache(id);
 
       return { success: true, newPassword };
     }
@@ -295,6 +298,7 @@ export default async function (fastify: FastifyInstance) {
         .update(users)
         .set({ status: "deleted", updatedAt: new Date() })
         .where(eq(users.id, id));
+      invalidateUserAuthCache(id);
 
       return { success: true };
     }

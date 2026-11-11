@@ -25,6 +25,12 @@ const METADATA_HOSTNAMES = new Set([
 ]);
 
 export interface OutboundUrlCheckOptions {
+  /**
+   * Whether private/loopback addresses (127.0.0.1, localhost, RFC1918) are permitted.
+   * Defaults to true for admin-configured LLM upstreams and local proxies (e.g. Ollama, vLLM,
+   * Clash 127.0.0.1:7890) unless BLOCK_PRIVATE_UPSTREAM_URLS=true is set.
+   * Cloud metadata & link-local addresses (169.254.0.0/16, fe80::/10, 0.0.0.0) are ALWAYS blocked.
+   */
   allowPrivate?: boolean;
   allowedProtocols?: string[];
 }
@@ -36,13 +42,10 @@ function shouldAllowPrivateTargets(options?: OutboundUrlCheckOptions): boolean {
   if (process.env.ALLOW_PRIVATE_UPSTREAM_URLS === "true") {
     return true;
   }
-  if (
-    process.env.NODE_ENV === "test" &&
-    process.env.ENFORCE_SSRF_GUARD_IN_TEST !== "true"
-  ) {
-    return true;
+  if (process.env.BLOCK_PRIVATE_UPSTREAM_URLS === "true") {
+    return false;
   }
-  return false;
+  return true;
 }
 
 export function isForbiddenIpAddress(
@@ -67,7 +70,7 @@ export function isForbiddenIpAddress(
     return {
       forbidden: true,
       reason:
-        "禁止访问内网或回环地址（如需允许私有上游，请设置环境变量 ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+        "禁止访问内网或回环地址（如需允许私有目标，请设置环境变量 ALLOW_PRIVATE_UPSTREAM_URLS=true）",
     };
   }
 
@@ -110,7 +113,7 @@ export async function validateOutboundUrl(
     return {
       ok: false,
       error:
-        "禁止访问内网或回环地址（如需允许私有上游，请设置环境变量 ALLOW_PRIVATE_UPSTREAM_URLS=true）",
+        "禁止访问内网或回环地址（如需允许私有目标，请设置环境变量 ALLOW_PRIVATE_UPSTREAM_URLS=true）",
     };
   }
 
@@ -134,24 +137,4 @@ export async function validateOutboundUrl(
   }
 
   return { ok: true, url: parsed };
-}
-
-export function hasSameUrlOrigin(
-  urlA?: string | null,
-  urlB?: string | null,
-): boolean {
-  const cleanA = (urlA || "").trim();
-  const cleanB = (urlB || "").trim();
-  if (!cleanA && !cleanB) return true;
-  if (!cleanA || !cleanB) return false;
-  try {
-    const parsedA = new URL(cleanA);
-    const parsedB = new URL(cleanB);
-    return (
-      parsedA.protocol.toLowerCase() === parsedB.protocol.toLowerCase() &&
-      parsedA.host.toLowerCase() === parsedB.host.toLowerCase()
-    );
-  } catch {
-    return false;
-  }
 }

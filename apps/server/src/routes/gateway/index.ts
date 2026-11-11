@@ -5,7 +5,7 @@ import { modelsHandler } from "./models";
 const gatewayBodyLimit =
   Number(process.env.MAX_GATEWAY_BODY_BYTES) > 0
     ? Number(process.env.MAX_GATEWAY_BODY_BYTES)
-    : 100 * 1024 * 1024; // 100MB default for multimodal LLM payloads
+    : 256 * 1024 * 1024; // 256MB default for multimodal/PDF/video LLM payloads
 
 export default async function (fastify: FastifyInstance) {
   const postOpts = { bodyLimit: gatewayBodyLimit };

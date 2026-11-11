@@ -2,10 +2,11 @@ import crypto from "crypto";
 import type { FastifyRequest, FastifyReply } from "fastify";
 import { eq } from "drizzle-orm";
 import { db } from "../../db";
-import { apiKeys, users } from "../../db/schema";
+import { apiKeys } from "../../db/schema";
 import { systemToken } from "../../utils/systemToken";
 import { formatError } from "../../utils/gatewayError";
 import { normalizeIp } from "../../utils/ipAcl";
+import { getCachedUserAuth } from "../../utils/userAuthCache";
 import type { AuthContext } from "./types";
 
 function constantTimeEquals(a: string, b: string): boolean {
@@ -162,11 +163,8 @@ export async function extractAndValidateApiKey(
     return null;
   }
 
-  const ownerList = await db
-    .select({ status: users.status })
-    .from(users)
-    .where(eq(users.id, apiKeyRecord.userId));
-  if (ownerList.length > 0 && ownerList[0].status !== "active") {
+  const ownerUser = await getCachedUserAuth(apiKeyRecord.userId);
+  if (ownerUser && ownerUser.status !== "active") {
     reply
       .code(403)
       .send(
@@ -185,5 +183,6 @@ export async function extractAndValidateApiKey(
     apiKeyRecord,
     userId: apiKeyRecord.userId,
     isSystemKey: false,
+    ownerUser,
   };
 }

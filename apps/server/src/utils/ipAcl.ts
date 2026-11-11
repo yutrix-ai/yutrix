@@ -3,6 +3,31 @@ import type { FastifyRequest } from "fastify";
 
 const UNRESTRICTED_TOKENS = new Set(["*", "all", "0.0.0.0/0", "::/0"]);
 
+export const DEFAULT_TRUSTED_PROXIES = [
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "::1/128",
+  "fc00::/7",
+];
+
+export function parseTrustProxy(rawValue?: string): boolean | string | string[] {
+  // Default: trust loopback & local reverse-proxy bridge subnets (Caddy, Nginx, Docker/K8s ingress),
+  // while ignoring spoofed X-Forwarded-* headers from direct public internet connections.
+  if (!rawValue) return DEFAULT_TRUSTED_PROXIES;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return DEFAULT_TRUSTED_PROXIES;
+  const lower = trimmed.toLowerCase();
+  if (lower === "true" || lower === "1") return true;
+  if (lower === "false" || lower === "0") return false;
+  const parts = trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length === 1 ? parts[0] : parts;
+}
+
 export function normalizeIp(ip: string): string {
   if (!ip) return "";
   let value = ip.trim();

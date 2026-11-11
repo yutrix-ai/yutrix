@@ -97,7 +97,13 @@ ${modelTable}
 }
 
 async function sendDingTalkMessage(webhook: string, secret: string, content: string) {
-  const urlCheck = await validateOutboundUrl(webhook);
+  const allowPrivateInTest =
+    process.env.NODE_ENV === "test" &&
+    process.env.ENFORCE_SSRF_GUARD_IN_TEST !== "true";
+  const urlCheck = await validateOutboundUrl(webhook, {
+    allowPrivate:
+      process.env.ALLOW_PRIVATE_UPSTREAM_URLS === "true" || allowPrivateInTest,
+  });
   if (!urlCheck.ok) {
     throw new Error(`Invalid DingTalk webhook URL: ${urlCheck.error}`);
   }

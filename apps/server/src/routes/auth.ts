@@ -9,6 +9,7 @@ import { strongPasswordSchema } from "../utils/password";
 import { logAction } from "../utils/actionLogger";
 import { requireAuth, getPasswordSignature } from "../middleware/auth";
 import { createRateLimiter } from "../utils/rateLimit";
+import { invalidateUserAuthCache } from "../utils/userAuthCache";
 
 class InviteCodeExhaustedError extends Error {
   constructor() {
@@ -302,6 +303,7 @@ export default async function (fastify: FastifyInstance) {
         .update(users)
         .set({ passwordHash: newPasswordHash, updatedAt: new Date() })
         .where(eq(users.id, dbUser.id));
+      invalidateUserAuthCache(dbUser.id);
 
       const freshToken = fastify.jwt.sign(
         {

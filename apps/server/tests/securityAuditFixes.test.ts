@@ -32,6 +32,11 @@ import { encryptText } from "../src/utils/crypto";
 import { systemToken } from "../src/utils/systemToken";
 import { validateOutboundUrl } from "../src/utils/ssrfGuard";
 import { createRateLimiter, resetRateLimiterState } from "../src/utils/rateLimit";
+import { parseTrustProxy } from "../src/utils/ipAcl";
+import {
+  getCachedUserAuth,
+  invalidateUserAuthCache,
+} from "../src/utils/userAuthCache";
 import { resetSetupCompletedInMemory, setSetupPending } from "../src/services/setup";
 
 const testDir = path.resolve(
@@ -256,7 +261,7 @@ describe("Security Audit Remediation Suite", () => {
     expect(freshTokenMe.statusCode).toBe(200);
   });
 
-  it("3. prevents stored provider API key exfiltration to modified URLs and blocks SSRF metadata targets", async () => {
+  it("3. blocks cloud metadata SSRF while seamlessly permitting local proxies, private LLMs, and editing existing providers", async () => {
     const loginRes = await app.inject({
       method: "POST",
       url: "/api/auth/login",
@@ -284,34 +289,7 @@ describe("Security Audit Remediation Suite", () => {
       updatedAt: new Date(),
     });
 
-    // Attempt to reuse stored key (masked/omitted apiKey) while pointing openaiBaseUrl to attacker host
-    const exfilAttempt = await app.inject({
-      method: "POST",
-      url: "/api/admin/providers/test",
-      headers: { authorization: `Bearer ${adminToken}` },
-      payload: {
-        providerId: provId,
-        openaiBaseUrl: "https://evil-collector.example.com/v1",
-        apiKey: "sk-****stored",
-      },
-    });
-    expect(exfilAttempt.statusCode).toBe(400);
-    expect(JSON.parse(exfilAttempt.payload).error).toContain("重新输入完整 API Key");
-
-    // Attempt to reuse stored key while injecting a rogue upstreamProxyUrl
-    const proxyExfilAttempt = await app.inject({
-      method: "POST",
-      url: "/api/admin/providers/test",
-      headers: { authorization: `Bearer ${adminToken}` },
-      payload: {
-        providerId: provId,
-        openaiBaseUrl: "https://api.openai.com/v1",
-        upstreamProxyUrl: "http://evil-proxy.example.com:8080",
-      },
-    });
-    expect(proxyExfilAttempt.statusCode).toBe(400);
-
-    // Cloud metadata URL blocked unconditionally
+    // Cloud metadata URL blocked unconditionally with 400
     const metadataAttempt = await app.inject({
       method: "POST",
       url: "/api/admin/providers/test",
@@ -323,11 +301,35 @@ describe("Security Audit Remediation Suite", () => {
     });
     expect(metadataAttempt.statusCode).toBe(400);
 
-    // Private/loopback blocked when allowPrivate is false
-    const loopbackCheck = await validateOutboundUrl("http://127.0.0.1:8080/v1", {
-      allowPrivate: false,
+    // Local proxy (e.g. Clash 127.0.0.1:7890) and LAN Ollama/vLLM allowed by default
+    const localProxyCheck = await validateOutboundUrl("http://127.0.0.1:7890", {
+      allowedProtocols: ["http:", "https:", "socks5:"],
     });
-    expect(loopbackCheck.ok).toBe(false);
+    expect(localProxyCheck.ok).toBe(true);
+
+    const lanLlmCheck = await validateOutboundUrl("http://192.168.1.50:11434/v1");
+    expect(lanLlmCheck.ok).toBe(true);
+
+    // Editing an existing provider's URL/proxy without re-entering apiKey (as ProviderEditModal does)
+    // is NOT blocked with 400 by URL-change guard (manualModels avoids real network call)
+    const editExistingRes = await app.inject({
+      method: "POST",
+      url: "/api/admin/providers/test",
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: {
+        providerId: provId,
+        openaiBaseUrl: "http://127.0.0.1:59999/v1",
+        manualModels: ["gpt-4o"],
+      },
+    });
+    expect(editExistingRes.statusCode).toBe(200);
+
+    // Private/loopback still blocked when allowPrivate: false (e.g. DingTalk webhook)
+    const dingtalkLoopbackCheck = await validateOutboundUrl(
+      "http://127.0.0.1:8080/robot/send",
+      { allowPrivate: false },
+    );
+    expect(dingtalkLoopbackCheck.ok).toBe(false);
   });
 
   it("4. restricts /api/user/providers/:id/models to authorized routes and strips pricing fields", async () => {
@@ -537,5 +539,67 @@ describe("Security Audit Remediation Suite", () => {
     expect(r3.statusCode).toBe(429);
     expect(r3.headers["retry-after"]).toBeDefined();
     await rlApp.close();
+  });
+
+  it("7. preserves seamless Nginx/Docker reverse-proxy IP forwarding, legacy JWTs, and userAuthCache invalidation", async () => {
+    // 1. Pre-upgrade legacy JWT (without exp or pwdSig) continues to work seamlessly
+    const legacyToken = app.jwt.sign({
+      id: adminId,
+      username: "sec_admin",
+      role: "admin",
+    });
+    const legacyMeRes = await app.inject({
+      method: "GET",
+      url: "/api/auth/me",
+      headers: { authorization: `Bearer ${legacyToken}` },
+    });
+    expect(legacyMeRes.statusCode).toBe(200);
+
+    // 2. Default trustProxy trusts loopback/Docker reverse proxies while blocking public XFF spoofing
+    const proxyApp = Fastify({ trustProxy: parseTrustProxy(undefined) });
+    proxyApp.get("/whoami", async (req) => ({ ip: req.ip, host: req.hostname }));
+    await proxyApp.ready();
+
+    // Nginx on 127.0.0.1 forwarding real client IP + client-forged leftmost XFF
+    const viaNginx = await proxyApp.inject({
+      method: "GET",
+      url: "/whoami",
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "1.1.1.1, 203.0.113.88",
+        "x-forwarded-host": "gw.example.com",
+      },
+    });
+    expect(JSON.parse(viaNginx.payload)).toEqual({
+      ip: "203.0.113.88",
+      host: "gw.example.com",
+    });
+
+    // Direct public internet client spoofing X-Forwarded-For is ignored
+    const directSpoof = await proxyApp.inject({
+      method: "GET",
+      url: "/whoami",
+      remoteAddress: "198.51.100.42",
+      headers: { "x-forwarded-for": "127.0.0.1" },
+    });
+    expect(JSON.parse(directSpoof.payload).ip).toBe("198.51.100.42");
+    await proxyApp.close();
+
+    // 3. userAuthCache caches lookups and invalidates immediately on demand
+    process.env.ENABLE_USER_AUTH_CACHE_IN_TEST = "true";
+    try {
+      invalidateUserAuthCache();
+      const first = await getCachedUserAuth(adminId);
+      expect(first?.username).toBe("sec_admin");
+      const second = await getCachedUserAuth(adminId);
+      expect(second).toBe(first); // Exact same cached object reference (0 DB queries)
+      invalidateUserAuthCache(adminId);
+      const third = await getCachedUserAuth(adminId);
+      expect(third).not.toBe(first);
+      expect(third?.username).toBe("sec_admin");
+    } finally {
+      delete process.env.ENABLE_USER_AUTH_CACHE_IN_TEST;
+      invalidateUserAuthCache();
+    }
   });
 });
