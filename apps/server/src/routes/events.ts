@@ -19,7 +19,17 @@ export default async function (fastify: FastifyInstance) {
       reply.raw.setHeader("Cache-Control", "no-cache, no-transform");
       reply.raw.setHeader("Connection", "keep-alive");
       reply.raw.setHeader("X-Accel-Buffering", "no");
-      reply.raw.setHeader("Access-Control-Allow-Origin", "*");
+      const allowedOrigin = reply.getHeader("access-control-allow-origin");
+      if (allowedOrigin) {
+        reply.raw.setHeader("Access-Control-Allow-Origin", String(allowedOrigin));
+      }
+      const allowCredentials = reply.getHeader("access-control-allow-credentials");
+      if (allowCredentials) {
+        reply.raw.setHeader(
+          "Access-Control-Allow-Credentials",
+          String(allowCredentials),
+        );
+      }
       reply.raw.flushHeaders?.();
 
       const sendEvent = (event: string, data: any) => {

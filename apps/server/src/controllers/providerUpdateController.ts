@@ -8,6 +8,35 @@ import {
   createProviderSchema,
   updateProviderSchema,
 } from "../services/providerService";
+import { validateOutboundUrl } from "../utils/ssrfGuard";
+
+async function validateProviderUrls(data: {
+  openaiBaseUrl?: string | null;
+  anthropicBaseUrl?: string | null;
+  upstreamProxyUrl?: string | null;
+  weightProxyUrl?: string | null;
+}): Promise<string | null> {
+  if (data.openaiBaseUrl) {
+    const res = await validateOutboundUrl(data.openaiBaseUrl);
+    if (!res.ok) return res.error;
+  }
+  if (data.anthropicBaseUrl) {
+    const res = await validateOutboundUrl(data.anthropicBaseUrl);
+    if (!res.ok) return res.error;
+  }
+  const proxyOpts = {
+    allowedProtocols: ["http:", "https:", "socks:", "socks5:", "socks5h:"],
+  };
+  if (data.upstreamProxyUrl) {
+    const res = await validateOutboundUrl(data.upstreamProxyUrl, proxyOpts);
+    if (!res.ok) return res.error;
+  }
+  if (data.weightProxyUrl) {
+    const res = await validateOutboundUrl(data.weightProxyUrl, proxyOpts);
+    if (!res.ok) return res.error;
+  }
+  return null;
+}
 
 async function getFirstActiveProviderApiKey(providerId: string): Promise<string> {
   const existingKeys = await db.select().from(providerApiKeys).where(and(eq(providerApiKeys.providerId, providerId), eq(providerApiKeys.status, "active")));
@@ -23,6 +52,10 @@ export const createProvider = async (request: FastifyRequest, reply: FastifyRepl
           .send({ error: "Invalid input", details: parsed.error.issues });
 
       const data = parsed.data;
+      const urlErr = await validateProviderUrls(data);
+      if (urlErr) {
+        return reply.code(400).send({ error: urlErr });
+      }
       const providerApiKey = data.apiKey || "";
 
       if (!data.testSessionId) {
@@ -164,6 +197,10 @@ export const updateProvider = async (request: FastifyRequest, reply: FastifyRepl
         return reply.code(400).send({ error: "Invalid input", details: parsed.error.issues });
 
       const data = parsed.data;
+      const updateUrlErr = await validateProviderUrls(data);
+      if (updateUrlErr) {
+        return reply.code(400).send({ error: updateUrlErr });
+      }
 
       const existingProviders = await db.select().from(providers).where(eq(providers.id, id));
       if (existingProviders.length === 0) return reply.code(404).send({ error: "Provider not found" });

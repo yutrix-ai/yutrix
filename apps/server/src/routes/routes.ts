@@ -2,15 +2,10 @@ import { FastifyInstance } from "fastify";
 import * as userRouteController from "../controllers/userRouteController";
 import * as adminRouteController from "../controllers/adminRouteController";
 import * as adminRouteMutateController from "../controllers/adminRouteMutateController";
+import { requireAuth } from "../middleware/auth";
 
 export default async function (fastify: FastifyInstance) {
-  fastify.addHook("onRequest", async (request, reply) => {
-    try {
-      await request.jwtVerify();
-    } catch (err) {
-      reply.send(err);
-    }
-  });
+  fastify.addHook("onRequest", requireAuth);
 
   fastify.get("/api/user/routes", userRouteController.getUserRoutes);
   fastify.get("/api/user/providers/:id/models", userRouteController.getProviderModels);

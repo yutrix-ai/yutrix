@@ -178,9 +178,19 @@ export async function downloadSkill(
   if (!pkg) return reply.code(404).send({ error: "Skill not found" });
   const files = JSON.parse(pkg.files) as Record<string, string>;
   const zip = buildSkillZipBuffer(files);
-  const filename = `${pkg.username}-skill-v${pkg.version}.zip`;
+  const safeBase = String(pkg.username || "user")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .slice(0, 64) || "user";
+  const safeVersion = String(pkg.version ?? 1).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const asciiFilename = `${safeBase}-skill-v${safeVersion}.zip`;
+  const utf8Filename = encodeURIComponent(
+    `${String(pkg.username || "user").replace(/[\r\n"\\/]/g, "_")}-skill-v${safeVersion}.zip`,
+  );
   reply
     .header("Content-Type", "application/zip")
-    .header("Content-Disposition", `attachment; filename="${filename}"`)
+    .header(
+      "Content-Disposition",
+      `attachment; filename="${asciiFilename}"; filename*=UTF-8''${utf8Filename}`,
+    )
     .send(zip);
 }

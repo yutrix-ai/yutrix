@@ -11,13 +11,38 @@ import { scheduleDingTalkJobs } from "./services/dingtalk";
 import { scheduleDistillationJobs } from "./services/distillation/scheduler";
 import { logAction } from "./utils/actionLogger";
 import { startLogCleanupWorker } from "./utils/logCleanup";
+import { loadDbConfig } from "./db/config";
 
 const envPath = process.cwd().endsWith("server") ? "../../.env" : ".env";
 dotenv.config({ path: envPath, quiet: true });
 
+function parseTrustProxy(rawValue?: string): boolean | string | string[] {
+  if (!rawValue) return false;
+  const trimmed = rawValue.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === "true" || lower === "1") return true;
+  if (lower === "false" || lower === "0") return false;
+  const parts = trimmed
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length === 1 ? parts[0] : parts;
+}
+
 const port = Number(process.env.PORT) || 3000;
 const host = process.env.HOST || "127.0.0.1";
 let secret = process.env.PROMPTGATE_SECRET;
+if (!secret) {
+  try {
+    secret = loadDbConfig().secret;
+    if (secret) {
+      process.env.PROMPTGATE_SECRET = secret;
+    }
+  } catch {
+    // Ignore config read errors before setup
+  }
+}
 
 if (!secret) {
   if (process.env.NODE_ENV === "production") {
@@ -28,6 +53,7 @@ if (!secret) {
       "WARN: PROMPTGATE_SECRET is not set. Generating a temporary secret for development.",
     );
     secret = crypto.randomBytes(32).toString("hex");
+    process.env.PROMPTGATE_SECRET = secret;
   }
 }
 
@@ -40,6 +66,11 @@ if (backupPassword) {
   }
 }
 
+const defaultApiBodyLimit =
+  Number(process.env.MAX_API_BODY_BYTES) > 0
+    ? Number(process.env.MAX_API_BODY_BYTES)
+    : 10 * 1024 * 1024; // 10MB default for management & auth APIs
+
 const fastify = Fastify({
   logger: {
     level: process.env.NODE_ENV === "production" ? "info" : "debug",
@@ -47,8 +78,8 @@ const fastify = Fastify({
       target: "pino-pretty",
     },
   },
-  trustProxy: true,
-  bodyLimit: 1073741824, // 1GB — gateway should not restrict; let upstream LLM decide
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+  bodyLimit: defaultApiBodyLimit,
 });
 
 // Gracefully handle empty JSON bodies (e.g. for DELETE requests)
@@ -91,6 +122,9 @@ import {
 // We manage CORS manually via hooks for dynamic origin allowing
 fastify.addHook("onRequest", async (request, reply) => {
   incrementInFlight();
+  reply.header("X-Content-Type-Options", "nosniff");
+  reply.header("X-Frame-Options", "DENY");
+  reply.header("Referrer-Policy", "strict-origin-when-cross-origin");
 
   // Maintenance mode gate per PRD §9.2
   if (isMaintenanceMode()) {

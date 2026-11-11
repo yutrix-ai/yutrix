@@ -147,8 +147,8 @@ export async function testDbConnection(params: TestDbParams): Promise<TestDbResu
       });
       await pool.query("SELECT 1 as val;");
       return { ok: true, message: "Connected to PostgreSQL database successfully" };
-    } catch (err: any) {
-      return { ok: false, error: err.message || "Failed to connect to PostgreSQL" };
+    } catch {
+      return { ok: false, error: "Failed to connect to PostgreSQL database" };
     } finally {
       if (pool) {
         try {
@@ -170,8 +170,8 @@ export async function testDbConnection(params: TestDbParams): Promise<TestDbResu
       }
       fs.accessSync(dir, fs.constants.W_OK);
       return { ok: true, message: "SQLite database directory is valid and writable" };
-    } catch (err: any) {
-      return { ok: false, error: err.message || "SQLite directory is not writable" };
+    } catch {
+      return { ok: false, error: "SQLite directory is invalid or not writable" };
     }
   }
 
@@ -255,6 +255,7 @@ export async function completeSetup(params: CompleteSetupParams): Promise<{
       url: params.driver === "postgres" ? params.databaseUrl || "" : "",
     },
     setupCompletedAt: completedAt,
+    secret,
   };
 
   // 1. Save config with 0600 mode
@@ -365,13 +366,16 @@ export async function completeSetup(params: CompleteSetupParams): Promise<{
   await ensureDefaultGroup();
   await ensureExclusiveUserGroupMembership();
 
+  const finalAdminId =
+    existingAdmin.length === 0 ? adminId : existingAdmin[0].id;
+
   // 7. Mark setup state
   setupCompletedInMemory = true;
   setSetupPending(false);
 
   return {
     ok: true,
-    admin: { id: adminId, username, role: "admin" },
+    admin: { id: finalAdminId, username, role: "admin" },
     config: newConfig,
   };
 }

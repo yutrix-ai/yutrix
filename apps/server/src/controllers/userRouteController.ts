@@ -131,8 +131,63 @@ export async function getUserRoutes(request: FastifyRequest, reply: FastifyReply
 }
 
 export async function getProviderModels(request: FastifyRequest, reply: FastifyReply) {
+  const user = request.user as any;
   const { id } = request.params as { id: string };
-  return await db.select().from(providerModels).where(eq(providerModels.providerId, id));
+
+  if (user.role !== "admin") {
+    const authorizedRouteIds = await getUserAuthorizedRouteIds(user.id);
+    if (authorizedRouteIds.size === 0) {
+      return reply.code(403).send({ error: "无权访问该供应商模型列表" });
+    }
+
+    const dailyStartStr = await getDailyStartTime();
+    const now = new Date();
+    const enabledRoutes = await db
+      .select()
+      .from(endpointRoutes)
+      .where(eq(endpointRoutes.enabled, true));
+
+    let hasAuthorizedProviderAccess = false;
+    for (const route of enabledRoutes) {
+      if (!authorizedRouteIds.has(route.id)) continue;
+      let activeProviderId = route.providerId;
+      let activeAllowClientModel = !!route.allowClientModel;
+      const activeSchedule = getActiveRouteSchedule(
+        route.schedules,
+        now,
+        dailyStartStr,
+      );
+      if (activeSchedule) {
+        activeProviderId = activeSchedule.providerId;
+        activeAllowClientModel = !!activeSchedule.allowClientModel;
+      }
+      if (activeAllowClientModel && activeProviderId === id) {
+        hasAuthorizedProviderAccess = true;
+        break;
+      }
+    }
+
+    if (!hasAuthorizedProviderAccess) {
+      return reply.code(403).send({ error: "无权访问该供应商模型列表" });
+    }
+  }
+
+  const rows = await db
+    .select()
+    .from(providerModels)
+    .where(eq(providerModels.providerId, id));
+
+  return rows.map((m) => ({
+    id: m.id,
+    providerId: m.providerId,
+    modelId: m.modelId,
+    displayName: m.displayName,
+    enabled: m.enabled,
+    active: m.active,
+    contextWindowTokens: m.contextWindowTokens,
+    maxOutputTokens: m.maxOutputTokens,
+    createdAt: m.createdAt,
+  }));
 }
 
 export async function overrideUserRoute(request: FastifyRequest, reply: FastifyReply) {

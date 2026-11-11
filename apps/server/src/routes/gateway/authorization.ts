@@ -38,6 +38,23 @@ export async function checkRouteAuthorization(
   request: FastifyRequest,
 ): Promise<{ username?: string; userRole: string; clientIp: string } | null> {
   const userList = await db.select().from(users).where(eq(users.id, userId));
+  if (
+    apiKeyRecord.id !== "system" &&
+    userList.length > 0 &&
+    userList[0].status !== "active"
+  ) {
+    reply
+      .code(403)
+      .send(
+        formatError(
+          incomingProtocol,
+          403,
+          "账号已被禁用或已注销",
+          "permission_denied",
+        ),
+      );
+    return null;
+  }
   const username = userList.length > 0 ? userList[0].username : undefined;
   const userRole = userList.length > 0 ? userList[0].role : "user";
   const clientIp = getClientIp(request);

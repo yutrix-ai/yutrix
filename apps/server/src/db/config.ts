@@ -18,6 +18,7 @@ export interface YutrixDbConfig {
     url: string;
   };
   setupCompletedAt: number | string | null;
+  secret?: string;
 }
 
 export const DEFAULT_DB_CONFIG: YutrixDbConfig = {
@@ -79,6 +80,10 @@ export function loadDbConfig(options: LoadDbConfigOptions = {}): YutrixDbConfig 
   let sqliteFile = fileConfig.sqlite?.file || DEFAULT_DB_CONFIG.sqlite.file;
   let postgresUrl = fileConfig.postgres?.url || DEFAULT_DB_CONFIG.postgres.url;
   let setupCompletedAt = fileConfig.setupCompletedAt ?? DEFAULT_DB_CONFIG.setupCompletedAt;
+  const secret =
+    typeof fileConfig.secret === "string" && fileConfig.secret.trim().length > 0
+      ? fileConfig.secret.trim()
+      : undefined;
 
   const dbUrl = env.DATABASE_URL?.trim();
   const dbDriver = env.DB_DRIVER?.trim().toLowerCase();
@@ -128,6 +133,7 @@ export function loadDbConfig(options: LoadDbConfigOptions = {}): YutrixDbConfig 
       url: postgresUrl,
     },
     setupCompletedAt,
+    ...(secret ? { secret } : {}),
   };
 }
 
@@ -141,11 +147,22 @@ export function saveDbConfig(
   options: { configPath?: string; cwd?: string } = {}
 ): void {
   const targetPath = options.configPath || getDbConfigPath(options.cwd);
+  const existing = readConfigFile(targetPath);
+  const merged: YutrixDbConfig = {
+    ...config,
+    ...(config.secret !== undefined
+      ? config.secret
+        ? { secret: config.secret }
+        : {}
+      : existing?.secret
+        ? { secret: existing.secret }
+        : {}),
+  };
   const dir = path.dirname(targetPath);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
-  fs.writeFileSync(targetPath, JSON.stringify(config, null, 2) + "\n", {
+  fs.writeFileSync(targetPath, JSON.stringify(merged, null, 2) + "\n", {
     encoding: "utf-8",
     mode: 0o600,
   });

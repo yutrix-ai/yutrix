@@ -4,6 +4,7 @@ import { db } from "../db";
 import { systemSettings } from "../db/schema";
 import { eq } from "drizzle-orm";
 import { getStatisticsData } from "./statistics";
+import { validateOutboundUrl } from "../utils/ssrfGuard";
 
 let currentTask: ScheduledTask | null = null;
 
@@ -96,6 +97,10 @@ ${modelTable}
 }
 
 async function sendDingTalkMessage(webhook: string, secret: string, content: string) {
+  const urlCheck = await validateOutboundUrl(webhook);
+  if (!urlCheck.ok) {
+    throw new Error(`Invalid DingTalk webhook URL: ${urlCheck.error}`);
+  }
   const timestamp = Date.now().toString();
   const stringToSign = timestamp + "\n" + secret;
   const hash = crypto.createHmac("sha256", secret).update(stringToSign).digest("base64");

@@ -2,10 +2,24 @@ import crypto from "crypto";
 import type { FastifyRequest, FastifyReply } from "fastify";
 import { eq } from "drizzle-orm";
 import { db } from "../../db";
-import { apiKeys } from "../../db/schema";
+import { apiKeys, users } from "../../db/schema";
 import { systemToken } from "../../utils/systemToken";
 import { formatError } from "../../utils/gatewayError";
+import { normalizeIp } from "../../utils/ipAcl";
 import type { AuthContext } from "./types";
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const digestA = crypto.createHash("sha256").update(a).digest();
+  const digestB = crypto.createHash("sha256").update(b).digest();
+  return crypto.timingSafeEqual(digestA, digestB) && a.length === b.length;
+}
+
+function isLoopbackRemoteSocket(request: FastifyRequest): boolean {
+  const rawRemote = request.socket?.remoteAddress || "";
+  if (!rawRemote) return true;
+  const normalized = normalizeIp(rawRemote);
+  return normalized === "127.0.0.1" || normalized === "::1";
+}
 
 /**
  * Extract the API key from request headers and validate it against the database.
@@ -54,9 +68,24 @@ export async function extractAndValidateApiKey(
   }
 
   // ── 2. System key path ───────────────────────────────────────────────
-  const isSystemKey = providedKey === `pg_system_${systemToken}`;
+  const expectedSystemKey = `pg_system_${systemToken}`;
+  const isSystemKey = constantTimeEquals(providedKey, expectedSystemKey);
 
   if (isSystemKey) {
+    if (!isLoopbackRemoteSocket(request)) {
+      reply
+        .code(401)
+        .send(
+          formatError(
+            incomingProtocol,
+            401,
+            "API Key 无效或未激活",
+            "invalid_api_key",
+          ),
+        );
+      return null;
+    }
+
     const userId = request.headers["x-promptgate-user-id"] as string;
     if (!userId) {
       reply
@@ -128,6 +157,24 @@ export async function extractAndValidateApiKey(
           401,
           "API Key 已过期",
           "invalid_api_key",
+        ),
+      );
+    return null;
+  }
+
+  const ownerList = await db
+    .select({ status: users.status })
+    .from(users)
+    .where(eq(users.id, apiKeyRecord.userId));
+  if (ownerList.length > 0 && ownerList[0].status !== "active") {
+    reply
+      .code(403)
+      .send(
+        formatError(
+          incomingProtocol,
+          403,
+          "账号已被禁用或已注销",
+          "permission_denied",
         ),
       );
     return null;

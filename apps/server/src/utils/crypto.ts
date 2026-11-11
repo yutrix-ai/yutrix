@@ -1,20 +1,31 @@
 import crypto from "crypto";
+import { loadDbConfig } from "../db/config";
 
 // Use the application secret as the encryption key
 const algorithm = "aes-256-gcm";
-const getSecret = () => {
-  const secret = process.env.PROMPTGATE_SECRET;
+let ephemeralFallbackKey: Buffer | null = null;
+let warnedEphemeralFallback = false;
+
+const getSecret = (): Buffer => {
+  let secret = process.env.PROMPTGATE_SECRET?.trim();
   if (!secret) {
-    if (process.env.NODE_ENV === "production") {
+    try {
+      secret = loadDbConfig().secret?.trim();
+    } catch {
+      // Ignore config read failure
+    }
+  }
+  if (!secret) {
+    if (!ephemeralFallbackKey) {
+      ephemeralFallbackKey = crypto.randomBytes(32);
+    }
+    if (!warnedEphemeralFallback) {
+      warnedEphemeralFallback = true;
       console.warn(
-        "[PromptGate] WARNING: PROMPTGATE_SECRET is not set in production. Using insecure fallback. Set a strong secret with: openssl rand -hex 32",
+        "[PromptGate] WARNING: PROMPTGATE_SECRET is not set. Using an ephemeral in-memory encryption key; encrypted values will not persist across restarts.",
       );
     }
-    // Keep the previous fallback for maximum backward compatibility
-    return crypto
-      .createHash("sha256")
-      .update("dev_secret_key_which_is_32_bytes_!")
-      .digest();
+    return ephemeralFallbackKey;
   }
   return crypto.createHash("sha256").update(secret).digest();
 };

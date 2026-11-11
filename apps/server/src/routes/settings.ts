@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
+import crypto from "crypto";
 import { exec } from "child_process";
 import { promisify } from "util";
 import { FastifyInstance } from "fastify";
@@ -9,6 +10,7 @@ import { systemSettings, endpointRoutes } from "../db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { requireAdmin, requireAuth } from "../middleware/auth";
+import { createRateLimiter } from "../utils/rateLimit";
 import { scheduleDingTalkJobs, triggerDingTalkPush } from "../services/dingtalk";
 import { refreshLoopGuardConfigCache, LOOP_GUARD_SETTING_STRING_DEFAULTS } from "../services/loopGuard";
 import { Pool } from "pg";
@@ -355,9 +357,16 @@ export default async function (fastify: FastifyInstance) {
     },
   );
 
+  const backupDownloadRateLimit = createRateLimiter({
+    scope: "admin:db-download",
+    max: 10,
+    windowMs: 60_000,
+    message: "数据库备份下载请求过于频繁，请稍后再试",
+  });
+
   fastify.get(
     "/api/admin/database/download",
-    { onRequest: [requireAdmin] },
+    { onRequest: [requireAdmin, backupDownloadRateLimit] },
     async (request, reply) => {
       if (getDbDriver() !== "sqlite") {
         return reply.code(400).send({
@@ -372,8 +381,22 @@ export default async function (fastify: FastifyInstance) {
         });
       }
 
-      const clientPassword = request.headers["x-backup-password"];
-      if (clientPassword !== backupPassword) {
+      const rawClientPassword = request.headers["x-backup-password"];
+      const clientPassword =
+        typeof rawClientPassword === "string" ? rawClientPassword : "";
+      const expectedDigest = crypto
+        .createHash("sha256")
+        .update(backupPassword)
+        .digest();
+      const providedDigest = crypto
+        .createHash("sha256")
+        .update(clientPassword)
+        .digest();
+      const isMatch =
+        crypto.timingSafeEqual(expectedDigest, providedDigest) &&
+        clientPassword.length === backupPassword.length;
+
+      if (!isMatch) {
         return reply.code(401).send({
           error: "Invalid backup password"
         });

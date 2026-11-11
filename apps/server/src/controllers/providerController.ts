@@ -10,6 +10,7 @@ import {
   testProviderSchema,
   runSingleTest
 } from "../services/providerService";
+import { hasSameUrlOrigin, validateOutboundUrl } from "../utils/ssrfGuard";
 
 export const listProviders = async (request: FastifyRequest, reply: FastifyReply) => {
       const list = await db.select().from(providers);
@@ -80,18 +81,58 @@ export const testProvider = async (request: FastifyRequest, reply: FastifyReply)
 
       if (providerId) {
         const existingProviders = await db.select().from(providers).where(eq(providers.id, providerId));
-        if (existingProviders.length > 0) {
-          if (!finalUpstreamProxyUrl) {
-            finalUpstreamProxyUrl = existingProviders[0].upstreamProxyUrl || undefined;
-          }
+        if (existingProviders.length === 0) {
+          return reply.code(404).send({ error: "Provider not found" });
+        }
+        const existingProvider = existingProviders[0];
+        if (!finalUpstreamProxyUrl) {
+          finalUpstreamProxyUrl = existingProvider.upstreamProxyUrl || undefined;
         }
 
         if (!finalApiKey || isMaskedApiKey(finalApiKey)) {
+          const openaiOriginChanged =
+            !!openaiBaseUrl &&
+            !hasSameUrlOrigin(openaiBaseUrl, existingProvider.openaiBaseUrl);
+          const anthropicOriginChanged =
+            !!anthropicBaseUrl &&
+            !hasSameUrlOrigin(anthropicBaseUrl, existingProvider.anthropicBaseUrl);
+          const proxyChanged =
+            upstreamProxyUrl !== undefined &&
+            (upstreamProxyUrl || "").trim() !==
+              (existingProvider.upstreamProxyUrl || "").trim();
+
+          if (openaiOriginChanged || anthropicOriginChanged || proxyChanged) {
+            return reply.code(400).send({
+              error: "修改供应商地址或代理地址时必须重新输入完整 API Key",
+            });
+          }
+
           const existingKeys = await db.select().from(providerApiKeys).where(and(eq(providerApiKeys.providerId, providerId), eq(providerApiKeys.status, 'active')));
           if (existingKeys.length > 0) {
             existingKeys.sort((a, b) => a.id.localeCompare(b.id));
             finalApiKey = decryptText(existingKeys[0].keyEncrypted);
           }
+        }
+      }
+
+      if (openaiBaseUrl) {
+        const check = await validateOutboundUrl(openaiBaseUrl);
+        if (!check.ok) {
+          return reply.code(400).send({ error: check.error });
+        }
+      }
+      if (anthropicBaseUrl) {
+        const check = await validateOutboundUrl(anthropicBaseUrl);
+        if (!check.ok) {
+          return reply.code(400).send({ error: check.error });
+        }
+      }
+      if (finalUpstreamProxyUrl) {
+        const check = await validateOutboundUrl(finalUpstreamProxyUrl, {
+          allowedProtocols: ["http:", "https:", "socks:", "socks5:", "socks5h:"],
+        });
+        if (!check.ok) {
+          return reply.code(400).send({ error: check.error });
         }
       }
 
