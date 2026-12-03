@@ -329,8 +329,13 @@ export const openRouterAdapter: ProviderAdapter = {
     // OpenRouter matches openrouter.ai hostname exactly
     if (parsed.hostname === "openrouter.ai") {
       const pathname = parsed.pathname;
-      // Accept /api/v1, /api/v1/, /api/v1/chat/completions, and any /api/v1/ prefix
-      return pathname === "/api/v1" || pathname.startsWith("/api/v1/");
+      // Accept /api (Anthropic SDK standard base URL), /api/, /api/v1, /api/v1/, and any /api/v1/ prefix
+      return (
+        pathname === "/api" ||
+        pathname === "/api/" ||
+        pathname === "/api/v1" ||
+        pathname.startsWith("/api/v1/")
+      );
     }
     return false;
   },
@@ -350,9 +355,14 @@ export const openRouterAdapter: ProviderAdapter = {
     return classifyError(input, context);
   },
 
-  overrideUpstreamBaseUrl(context: ProviderAdapterContext, originalBaseUrl: string): string | undefined {
+  overrideUpstreamBaseUrl(_context: ProviderAdapterContext, originalBaseUrl: string): string | undefined {
+    // Normalize Anthropic SDK base URL https://openrouter.ai/api[/] -> https://openrouter.ai/api/v1
+    const apiRootMatch = originalBaseUrl.match(/^(https?:\/\/openrouter\.ai\/api)\/?$/i);
+    if (apiRootMatch) {
+      return `${apiRootMatch[1]}/v1`;
+    }
     // Strip trailing endpoints if users mistakenly added them to the base URL
-    const match = originalBaseUrl.match(/^(https?:\/\/openrouter\.ai\/api\/v1)(\/chat\/completions)?\/?$/i);
+    const match = originalBaseUrl.match(/^(https?:\/\/openrouter\.ai\/api\/v1)(\/chat\/completions|\/messages)?\/?$/i);
     if (match) {
       return match[1];
     }

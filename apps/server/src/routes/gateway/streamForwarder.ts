@@ -743,6 +743,10 @@ export async function forwardSSEStreamTransparent(
                   visibleClientOutputSent = true;
                 }
               }
+              const deltaThinking = dataCopy.delta?.thinking;
+              if (typeof deltaThinking === "string" && deltaThinking.length > 0) {
+                eventHasSemanticContent = true;
+              }
               if (dataCopy.delta?.type === "input_json_delta") {
                 eventHasSemanticContent = true;
                 visibleClientOutputSent = true;
@@ -757,6 +761,9 @@ export async function forwardSSEStreamTransparent(
               if (block?.type === "text" && typeof block.text === "string" && block.text.length > 0) {
                 eventHasSemanticContent = true;
                 visibleClientOutputSent = true;
+              }
+              if (block?.type === "thinking" && typeof block.thinking === "string" && block.thinking.length > 0) {
+                eventHasSemanticContent = true;
               }
             }
             if (dataCopy.choices && dataCopy.choices.length > 0) {
@@ -839,9 +846,18 @@ export async function forwardSSEStreamTransparent(
                 if (observation?.reasoningText && observer && !isLengthCutoff) {
                   const delta = dataCopy.choices?.[0]?.delta || dataCopy.choices?.[0]?.message;
                   const hasReasoningContent = delta?.reasoning_content !== undefined;
+                  const hasAnthropicThinking =
+                    (dataCopy.type === "content_block_delta" && typeof dataCopy.delta?.thinking === "string")
+                    || (dataCopy.type === "content_block_start" && dataCopy.content_block?.type === "thinking" && typeof dataCopy.content_block?.thinking === "string");
                   if (hasReasoningContent) {
                     const rcText = typeof delta.reasoning_content === "string" ? delta.reasoning_content : "";
                     const extra = observation.reasoningText.replace(rcText, "");
+                    if (extra) observer.accumulatedReasoningText += extra;
+                  } else if (hasAnthropicThinking) {
+                    const thinkingText = dataCopy.type === "content_block_delta"
+                      ? dataCopy.delta.thinking
+                      : dataCopy.content_block.thinking;
+                    const extra = observation.reasoningText.replace(thinkingText, "");
                     if (extra) observer.accumulatedReasoningText += extra;
                   } else {
                     observer.accumulatedReasoningText += observation.reasoningText;

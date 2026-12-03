@@ -445,6 +445,13 @@ describe("timeout eject gateway + admin", () => {
     expect(recovered.response.statusCode).toBe(200);
     expect(recovered.response.json().choices[0].message.content).toBe("PROBE-SECRET");
     expect(stub.counts.get("teject-l0-rec.test") || 0).toBeGreaterThanOrEqual(2);
+    // The background recovery probe (2nd call to L0) must use a minimal probe body,
+    // not replay the user's original conversation message.
+    const l0Calls = stub.calls.filter((c) => c.url.includes("teject-l0-rec.test"));
+    expect(l0Calls.length).toBeGreaterThanOrEqual(2);
+    const probePayload = JSON.parse(l0Calls[1].body);
+    expect(probePayload.messages).toEqual([{ role: "user", content: "hi" }]);
+    expect(probePayload.stream).toBe(false);
   }, 15000);
 
   it("does not skip L0 on a sibling route that shares a provider identity pattern", async () => {

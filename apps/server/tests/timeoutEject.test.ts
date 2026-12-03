@@ -5,6 +5,8 @@ import {
 } from "../src/routes/gateway/clientClosed";
 import {
   TimeoutEjectStore,
+  buildLightweightProbeBody,
+  buildTimeoutEjectProbeSpec,
   globalTimeoutEjectStore,
   isFunnelL0Attempt,
   isNoAnswerTimeoutFailure,
@@ -12,6 +14,7 @@ import {
   maybeNoteTimeoutEject,
   parseRouteL0Identity,
   runDiscardedUpstreamProbe,
+  runDiscardedUpstreamProbeDetailed,
   shouldSkipCurrentAttempt,
   timeoutEjectAdminFields,
   timeoutEjectKey,
@@ -155,5 +158,131 @@ describe("discarded upstream probe", () => {
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(store.isEjected(key)).toBe(false);
+  });
+
+  it("builds a lightweight probe payload instead of replaying a giant user conversation", () => {
+    const giantBody = {
+      model: "openrouter/free",
+      stream: true,
+      max_tokens: 32000,
+      tools: [{ type: "function", function: { name: "bash", parameters: {} } }],
+      messages: Array.from({ length: 200 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: "x".repeat(500),
+      })),
+    };
+    const spec = buildTimeoutEjectProbeSpec({
+      baseUrl: "https://openrouter.ai/api/v1",
+      upstreamPath: "/chat/completions",
+      headers: {
+        Authorization: "Bearer sk-test",
+        "Content-Type": "application/json",
+        "Content-Length": "999999",
+      },
+      body: giantBody,
+      timeoutMs: 10_000,
+      upstreamProxyUrl: "http://127.0.0.1:7890",
+      protocol: "openai",
+    });
+
+    expect(spec.url).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(spec.upstreamProxyUrl).toBe("http://127.0.0.1:7890");
+    expect(spec.headers["Content-Length"]).toBeUndefined();
+    expect(spec.body.length).toBeLessThan(200);
+    expect(JSON.parse(spec.body)).toEqual({
+      model: "openrouter/free",
+      max_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(
+      JSON.parse(
+        buildLightweightProbeBody({
+          body: { model: "gpt-5", max_completion_tokens: 8000, messages: [{ role: "user", content: "huge" }] },
+          upstreamPath: "/chat/completions",
+          protocol: "openai",
+        }),
+      ),
+    ).toEqual({
+      model: "gpt-5",
+      max_completion_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(
+      JSON.parse(
+        buildLightweightProbeBody({
+          body: { model: "claude-sonnet", messages: [{ role: "user", content: "huge" }] },
+          upstreamPath: "/v1/messages",
+          protocol: "anthropic",
+        }),
+      ),
+    ).toEqual({
+      model: "claude-sonnet",
+      max_tokens: 16,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+    expect(
+      JSON.parse(
+        buildLightweightProbeBody({
+          body: { contents: [{ role: "user", parts: [{ text: "huge" }] }] },
+          upstreamPath: "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+          protocol: "google-native",
+        }),
+      ),
+    ).toEqual({
+      contents: [{ role: "user", parts: [{ text: "hi" }] }],
+      generationConfig: { maxOutputTokens: 16 },
+    });
+  });
+
+  it("attaches an undici ProxyAgent dispatcher when upstreamProxyUrl is configured", async () => {
+    let capturedInit: any;
+    const result = await runDiscardedUpstreamProbeDetailed({
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      headers: { "content-type": "application/json" },
+      body: "{\"model\":\"openrouter/free\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      timeoutMs: 200,
+      upstreamProxyUrl: "http://127.0.0.1:7890",
+      fetchImpl: async (_url, init) => {
+        capturedInit = init;
+        return new Response("{\"ok\":true}", { status: 200 });
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.status).toBe(200);
+    expect(capturedInit?.dispatcher).toBeDefined();
+  });
+
+  it("expires ejected records automatically after maxEjectMs and notifies onProbeResult", async () => {
+    const store = new TimeoutEjectStore({ maxEjectMs: 1000 });
+    const key = { routeId: "r-ttl", providerId: "p1", modelId: "m1" };
+    store.markEjected(key, undefined, 10_000);
+    expect(store.isEjected(key, 10_500)).toBe(true);
+    expect(store.observingForRoute("r-ttl", 10_500)).toBe(true);
+    expect(store.isEjected(key, 11_000)).toBe(false);
+    expect(store.observingForRoute("r-ttl", 11_000)).toBe(false);
+
+    const events: any[] = [];
+    store.markEjected(key);
+    launchDiscardedUpstreamProbe({
+      store,
+      key,
+      url: "https://l0.test/v1/chat/completions",
+      headers: {},
+      body: "{}",
+      timeoutMs: 200,
+      fetchImpl: async () => new Response("rate limited", { status: 429 }),
+      onProbeResult: (r) => events.push(r),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(events).toHaveLength(1);
+    expect(events[0].ok).toBe(false);
+    expect(events[0].status).toBe(429);
+    expect(store.isEjected(key)).toBe(true);
   });
 });

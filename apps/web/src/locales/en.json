@@ -34,7 +34,10 @@
         "client_closed": "Client closed requestId={{requestId}} provider={{providerName}} model={{modelId}} status={{statusCode}} tokens(in/out/total)={{promptTokens}}/{{completionTokens}}/{{totalTokens}} latency={{latencyMs}}ms error={{errorCode}} msg={{message}}",
         "empty_stream": "Empty upstream stream requestId={{requestId}} provider={{providerName}} model={{modelId}} fallback={{fallback}}",
         "failed": "Request failed requestId={{requestId}} ip={{ip}} statusCode={{statusCode}} error={{errorCode}} msg={{message}}",
-        "fallback": "Fallback triggered primary={{primaryProviderName}}/{{primaryModelId}} fallback={{fallbackProviderName}}/{{fallbackModelId}} reason={{reasonText}}",
+        "fallback": "Fallback triggered requestId={{requestId}} primary={{primaryProviderName}}/{{primaryModelId}} fallback={{fallbackProviderName}}/{{fallbackModelId}} reason={{reasonText}}",
+        "timeout_eject": {
+          "probe": "Timeout eject probe requestId={{requestId}} provider={{providerName}} model={{modelId}} ok={{ok}} status={{statusCode}} latency={{latencyMs}}ms msg={{message}}"
+        },
         "protocol_adapted": "Protocol adapted (Anthropic -> OpenAI) provider={{providerName}} model={{modelId}}",
         "protocol_adapted_failed": "Protocol adaptation failed reason={{reasonText}}",
         "timeout": "Request timeout provider={{providerName}} model={{modelId}}",

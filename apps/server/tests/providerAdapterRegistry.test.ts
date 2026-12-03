@@ -139,6 +139,17 @@ describe("Provider Adapter Registry — priority resolution", () => {
     expect(resolveProviderAdapter(ctx).id).toBe("openrouter");
   });
 
+  it("openrouter.ai/api (Anthropic SDK base URL) → openrouter", () => {
+    const ctx = makeContext({
+      rawBaseUrl: "https://openrouter.ai/api",
+      hostname: "openrouter.ai",
+      pathname: "/api",
+      providerProtocol: "anthropic",
+      incomingProtocol: "anthropic",
+    });
+    expect(resolveProviderAdapter(ctx).id).toBe("openrouter");
+  });
+
   it("openrouter.ai/api/v1/ (trailing slash) → openrouter", () => {
     const ctx = makeContext({
       rawBaseUrl: "https://openrouter.ai/api/v1/",

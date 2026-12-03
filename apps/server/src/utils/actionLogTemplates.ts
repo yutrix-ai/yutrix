@@ -58,7 +58,25 @@ export function renderActionLogServerLine(
   }
 
   if (code === "request.upstream_retry") {
-    return `${timestamp} ${event.level} Upstream retry requestId=${event.requestId} provider=${event.providerName} model=${event.modelId} status=${event.statusCode} attempt=${event.attempt}/${event.maxAttempts} reason=${event.reason} preserveAttemptCount=${event.preserveAttemptCount}`;
+    const parts = [
+      `${timestamp} ${event.level} Upstream retry`,
+      `requestId=${event.requestId ?? "-"}`,
+      `provider=${event.providerName ?? "-"}`,
+      `model=${event.modelId ?? "-"}`,
+      `status=${event.statusCode ?? "-"}`,
+    ];
+    if (event.attempt !== undefined || event.maxAttempts !== undefined) {
+      parts.push(`attempt=${event.attempt ?? "-"}/${event.maxAttempts ?? "-"}`);
+    }
+    parts.push(`reason=${event.reason ?? "-"}`);
+    if (event.preserveAttemptCount !== undefined) {
+      parts.push(`preserveAttemptCount=${event.preserveAttemptCount}`);
+    }
+    return parts.join(" ");
+  }
+
+  if (code === "request.timeout_eject.probe") {
+    return `${timestamp} ${event.level} Timeout eject probe requestId=${event.requestId} provider=${event.providerName} model=${event.modelId} ok=${event.ok} status=${event.statusCode ?? "-"} latency=${event.latencyMs}ms msg=${event.message || ""}`;
   }
 
   if (code === "request.provider_keys_exhausted_for_attempt") {
@@ -251,7 +269,16 @@ export function renderActionLogServerLine(
 
   // Legacy or unmapped fallback
   if (event.action) {
-    return `${timestamp} ${event.level} ${event.action}`;
+    const details = [
+      event.requestId ? `requestId=${event.requestId}` : "",
+      event.providerName ? `provider=${event.providerName}` : "",
+      event.modelId ? `model=${event.modelId}` : "",
+      event.fallbackReason ? `reason=${event.fallbackReason}` : "",
+      event.message ? `msg=${event.message}` : "",
+    ].filter(Boolean).join(" ");
+    return details
+      ? `${timestamp} ${event.level} ${event.action} ${details}`
+      : `${timestamp} ${event.level} ${event.action}`;
   }
 
   return `${timestamp} ${event.level} Unknown event code=${code}`;

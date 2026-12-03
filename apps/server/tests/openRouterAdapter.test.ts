@@ -115,6 +115,25 @@ describe("openRouterAdapter core capabilities", () => {
     };
     expect(openRouterAdapter.match(lowercaseHostCtx)).toBe(true);
 
+    const anthropicRootCtx = {
+      ...context,
+      providerProtocol: "anthropic",
+      incomingProtocol: "anthropic",
+      requestPath: "/v1/messages",
+      rawBaseUrl: "https://openrouter.ai/api",
+    };
+    expect(openRouterAdapter.match(anthropicRootCtx)).toBe(true);
+    expect(openRouterAdapter.overrideUpstreamBaseUrl!(anthropicRootCtx, "https://openrouter.ai/api")).toBe("https://openrouter.ai/api/v1");
+    expect(openRouterAdapter.overrideUpstreamBaseUrl!(anthropicRootCtx, "https://openrouter.ai/api/")).toBe("https://openrouter.ai/api/v1");
+    expect(openRouterAdapter.overrideUpstreamBaseUrl!(anthropicRootCtx, "https://openrouter.ai/api/v1/messages")).toBe("https://openrouter.ai/api/v1");
+    expect(openRouterAdapter.overrideUpstreamPath!(anthropicRootCtx, "/v1/messages")).toBe("/messages");
+
+    const docsPathCtx = {
+      ...context,
+      rawBaseUrl: "https://openrouter.ai/docs"
+    };
+    expect(openRouterAdapter.match(docsPathCtx)).toBe(false);
+
     const invalidHostCtx = {
       ...context,
       rawBaseUrl: "https://openrouter.ai.example.com/api/v1"

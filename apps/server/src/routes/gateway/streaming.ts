@@ -130,12 +130,27 @@ class StreamAuditObserver implements StreamForwardObserver {
    * Extracts content, reasoning, tool calls, and usage for audit purposes.
    */
   onParsedChunk(dataCopy: any): void {
-    // ─── Extract reasoning_content (from COPY) ───
+    // ─── Extract reasoning_content / Anthropic thinking (from COPY) ───
     const chunkDelta = dataCopy.choices?.[0]?.delta || dataCopy.choices?.[0]?.message;
     if (chunkDelta?.reasoning_content !== undefined) {
       if (typeof chunkDelta.reasoning_content === "string" && chunkDelta.reasoning_content) {
         this.accumulatedReasoningText += chunkDelta.reasoning_content;
       }
+    }
+    if (
+      dataCopy.type === "content_block_delta"
+      && dataCopy.delta?.type === "thinking_delta"
+      && typeof dataCopy.delta.thinking === "string"
+      && dataCopy.delta.thinking
+    ) {
+      this.accumulatedReasoningText += dataCopy.delta.thinking;
+    } else if (
+      dataCopy.type === "content_block_start"
+      && dataCopy.content_block?.type === "thinking"
+      && typeof dataCopy.content_block.thinking === "string"
+      && dataCopy.content_block.thinking
+    ) {
+      this.accumulatedReasoningText += dataCopy.content_block.thinking;
     }
 
     const isGoogleThoughtChunk = chunkDelta?.extra_content?.google?.thought === true;

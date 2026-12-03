@@ -291,8 +291,14 @@ export async function checkConcurrencyFallback(
 
     logAction({
       ...baseActionLog,
-      level: "警告",
+      level: "WARN",
+      code: "request.fallback",
       action: "路由并发降级",
+      primaryProviderName: provider.name,
+      primaryModelId: currentAttempt.modelId,
+      fallbackProviderName,
+      fallbackModelId: modelId,
+      reasonText: "并发队列已满",
       providerName: provider.name,
       modelId: currentAttempt.modelId,
       fallbackReason: `供应商 [${provider.name}] 队列已满，切换至 [${fallbackProviderName}] 的 [${modelId}]`,
@@ -393,8 +399,14 @@ export async function checkErrorFallback(
 
   logAction({
     ...baseActionLog,
-    level: "警告",
+    level: "WARN",
+    code: "request.fallback",
     action: "路由错误降级",
+    primaryProviderName: currentProviderName,
+    primaryModelId: currentAttempt.modelId,
+    fallbackProviderName,
+    fallbackModelId: modelId,
+    reasonText,
     providerName: currentProviderName,
     modelId: currentAttempt.modelId,
     fallbackReason: `供应商 [${currentProviderName}] 发生错误 (${reasonText})，切换至 [${fallbackProviderName}] 的 [${modelId}]`,

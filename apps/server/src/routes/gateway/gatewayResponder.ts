@@ -329,8 +329,10 @@ export async function handleGatewayResponse(ctx: GatewayRequestContext, response
         ctx.continuity.forwardedStreamText += streamResult.accumulatedCompletionText || "";
         ctx.continuity.accumulatedCompletionText = ctx.continuity.forwardedStreamText + ctx.continuity.hiddenContinuityText;
 
-        ctx.stream.promptTokens = ctx.continuity.promptTokens;
-        ctx.stream.completionTokens = ctx.continuity.completionTokens;
+        if ((ctx.continuity.committedRoundIds?.size ?? 0) > 0) {
+          ctx.stream.promptTokens = ctx.continuity.promptTokens;
+          ctx.stream.completionTokens = ctx.continuity.completionTokens;
+        }
         ctx.stream.accumulatedCompletionText = ctx.continuity.accumulatedCompletionText;
         if (isStitching) {
           ctx.stream.accumulatedReasoningText = ((ctx as any)._accumulatedReasoningText || "") + streamResult.accumulatedReasoningText;

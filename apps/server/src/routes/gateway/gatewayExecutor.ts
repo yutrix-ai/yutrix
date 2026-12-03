@@ -44,6 +44,7 @@ import {
   shouldSkipCurrentAttempt,
   timeoutEjectEnabled,
   timeoutEjectKeyFromAttempt,
+  type TimeoutEjectProbeResult,
   type TimeoutEjectProbeSpec,
 } from "./timeoutEject";
 import { classifyUpstreamErrorWithAdapter } from "./streamForwarder";
@@ -187,11 +188,29 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
   const { abortUpstream, abortOnRequestClose, abortOnReplyClose } = abortHandlers;
   const processQueue = await getGlobalQueue();
   const userQueue = getApiKeyQueue(authCtx.apiKeyRecord.id, authCtx.apiKeyRecord.concurrencyLimit);
+  let inputTokenLimitChecked = false;
   let strategyRoutingChecked = false;
   let strategyDecisionApplied = false;
   let longContextOverrideApplied = false;
   const failedModelKeys = new Set<string>();
   let stopEarlyStreamPrelude: (() => void) | undefined;
+
+  const makeTimeoutEjectProbeLogger = (providerName?: string, modelId?: string) =>
+    (probeResult: TimeoutEjectProbeResult) => {
+      logAction?.({
+        ...baseActionLog,
+        level: probeResult.ok ? "INFO" : "WARN",
+        code: "request.timeout_eject.probe",
+        providerName: providerName || "",
+        modelId: modelId || "",
+        statusCode: probeResult.status,
+        ok: probeResult.ok,
+        latencyMs: probeResult.latencyMs,
+        message: probeResult.ok
+          ? "L0 probe succeeded, ejection cleared"
+          : (probeResult.error || `HTTP ${probeResult.status ?? "unknown"}`),
+      });
+    };
 
   const continuityEngine = new ContinuityEngine();
   let keepContinuity = true;
@@ -264,6 +283,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
   const finalizeClientClosedRequest = async (opts?: {
     gotFirstChunk?: boolean;
     responseData?: any;
+    streamResult?: any;
   }) => {
     keepContinuity = false;
     clientClosedFinalized = true;
@@ -276,6 +296,40 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
     const statusCode = gotFirstChunk ? (rd?.status || 200) : CLIENT_CLOSED_STATUS;
     const disconnectMessage = clientClosedDisconnectMessage(gotFirstChunk);
     ctx.clientDisconnected = true;
+
+    if (
+      gotFirstChunk
+      && rd
+      && statusCode >= 200
+      && statusCode < 300
+      && !rd.roundUsageCommitted
+    ) {
+      try {
+        const toolArgsSource = opts?.streamResult?.accumulatedToolArgs || ctx.stream.accumulatedToolArgs;
+        const toolCalls = toolArgsSource ? Object.values(toolArgsSource) : [];
+        const roundUsage = await resolveRoundUsage(
+          ctx,
+          rd,
+          rd.roundRequestBody || ctx.usageRequestBody,
+          opts?.streamResult?.accumulatedCompletionText
+            || ctx.continuity.accumulatedCompletionText
+            || ctx.stream.accumulatedCompletionText
+            || "",
+          opts?.streamResult?.accumulatedReasoningText
+            || ctx.stream.accumulatedReasoningText
+            || "",
+          toolCalls,
+        );
+        commitRoundUsage(
+          ctx,
+          rd,
+          roundUsage,
+          rd.roundId || `client-closed-${ctx.continuity.committedRoundIds.size}`,
+        );
+      } catch (usageErr) {
+        console.error("[PromptGate] Failed to resolve client-closed stream usage:", usageErr);
+      }
+    }
 
     const finalLogSummary = await finalizeStreamLog(ctx, statusCode, {
       usageStatus: gotFirstChunk ? undefined : "failed",
@@ -693,7 +747,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             attemptCount++;
             currentRoundId = "round-" + Math.random().toString(36).slice(2) + "-" + Date.now();
 
-            if (attemptCount === 1) {
+            if (!inputTokenLimitChecked) {
+              inputTokenLimitChecked = true;
               const initialProviderList = await db.select().from(providers).where(and(eq(providers.id, currentAttempt.providerId), eq(providers.enabled, true)));
               const initialProvider = initialProviderList[0] || null;
 
@@ -829,6 +884,59 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             }
             const provider = providerList[0];
             ctx.activeProvider = provider;
+
+            if (shouldSkipCurrentAttempt(timeoutEjectEnabled(route), route, currentAttempt)) {
+              const ejectKey = timeoutEjectKeyFromAttempt(route, currentAttempt);
+              if (ejectKey) {
+                noteNoAnswerTimeoutEject({
+                  enabled: true,
+                  key: ejectKey,
+                  onProbeResult: makeTimeoutEjectProbeLogger(provider.name, currentAttempt.modelId),
+                });
+              }
+              const errorFallback = await checkErrorFallback({
+                failedModelKeys,
+                status: 504,
+                currentAttempt,
+                route,
+                body,
+                provider,
+                responseData: {
+                  status: 504,
+                  data: { error: { message: FIRST_TOKEN_TIMEOUT_MESSAGE, type: "timeout" } },
+                  isStream: false,
+                },
+                baseActionLog,
+                logAction,
+                incomingProtocol,
+              });
+              if (errorFallback) {
+                logAction({
+                  ...baseActionLog,
+                  level: "WARN",
+                  code: "request.upstream_retry",
+                  providerName: provider.name,
+                  modelId: currentAttempt.modelId,
+                  statusCode: 504,
+                  attempt: attemptCount,
+                  maxAttempts,
+                  reason: "timeout_eject_skip_l0",
+                  preserveAttemptCount: true,
+                });
+                currentAttempt = errorFallback.newAttempt;
+                ctx.currentAttempt = currentAttempt;
+                attemptCount--;
+                continue;
+              }
+              responseData = {
+                status: 504,
+                data: formatError(incomingProtocol, 504, "上游请求超时", "timeout"),
+                isStream: false,
+                provider,
+                baseLog: buildBaseLog(ctx, provider, null),
+              };
+              break;
+            }
 
             const modelConfigList = await db
               .select()
@@ -1746,49 +1854,6 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             insertInitialRequestLog(ctx, baseLog);
             isLogInserted = ctx.isLogInserted;
 
-            if (shouldSkipCurrentAttempt(timeoutEjectEnabled(route), route, currentAttempt)) {
-              const ejectKey = timeoutEjectKeyFromAttempt(route, currentAttempt);
-              if (ejectKey) {
-                noteNoAnswerTimeoutEject({ enabled: true, key: ejectKey });
-              }
-              const errorFallback = await checkErrorFallback({ failedModelKeys,
-                status: 504,
-                currentAttempt,
-                route,
-                body,
-                provider,
-                responseData: {
-                  status: 504,
-                  data: { error: { message: FIRST_TOKEN_TIMEOUT_MESSAGE, type: "timeout" } },
-                  isStream: false,
-                },
-                baseActionLog,
-                logAction,
-                incomingProtocol,
-              });
-              if (errorFallback) {
-                logAction({
-                  ...baseActionLog,
-                  level: "WARN",
-                  code: "request.upstream_retry",
-                  providerName: provider.name,
-                  modelId: currentAttempt.modelId,
-                  statusCode: 504,
-                  reason: "timeout_eject_skip_l0",
-                });
-                currentAttempt = errorFallback.newAttempt;
-                ctx.currentAttempt = currentAttempt;
-                attemptCount = reserveAttemptBudgetForLayerSwitch(attemptCount, maxAttempts);
-                continue;
-              }
-              responseData = {
-                status: 504,
-                data: formatError(incomingProtocol, 504, "上游请求超时", "timeout"),
-                isStream: false,
-              };
-              break;
-            }
-
             const attemptStartQueueMs = Date.now();
 
             // --- 14. Upstream Fetch (inside provider queue) ---
@@ -1873,6 +1938,9 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   headers: upstreamHeaders,
                   body: upstreamBody,
                   timeoutMs: attemptTimeoutMs,
+                  upstreamProxyUrl: provider.upstreamProxyUrl || undefined,
+                  protocol: upstreamProtocolForLog,
+                  modelId: currentAttempt.modelId,
                 });
               }
 
@@ -1991,15 +2059,10 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               responseData.activeKeyId = activeKeyId;
               responseData.availableKeys = activeKeysList;
               if (responseData.status >= 400) {
-                const adapterContext = {
-                  rawBaseUrl: provider.openaiBaseUrl,
-                  incomingProtocol,
-                  clientHeaders: request.headers,
-                };
                 responseData.terminalError = classifyUpstreamErrorWithAdapter(
                   adapter,
                   { rawError: responseData.data, statusCode: responseData.status, phase: "nonstream" },
-                  adapterContext
+                  adapterCtx
                 );
               }
             }
@@ -2436,6 +2499,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 status: responseData.status,
                 message: noAnswerTimeoutMessageFrom(responseData),
                 probeSpec: lastL0TimeoutEjectProbeSpec,
+                onProbeResult: makeTimeoutEjectProbeLogger(provider.name, currentAttempt.modelId),
               });
               const errorFallback = await checkErrorFallback({ failedModelKeys, status: responseData.status, currentAttempt, route, body, provider, responseData, baseActionLog, logAction, incomingProtocol });
               if (errorFallback) {
@@ -2526,6 +2590,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
           await finalizeClientClosedRequest({
             gotFirstChunk: ctx.stream.gotFirstChunk || respResult.meaningfulClientOutputSent,
             responseData,
+            streamResult: respResult,
           });
           return;
         }
@@ -2606,6 +2671,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             status: streamAvailabilityStatus,
             message: streamTermErr.message,
             probeSpec: lastL0TimeoutEjectProbeSpec,
+            onProbeResult: makeTimeoutEjectProbeLogger(ctx.activeProvider?.name, currentAttempt.modelId),
           });
           const errorFallback = await checkErrorFallback({ failedModelKeys,
             status: streamAvailabilityStatus,
@@ -2627,10 +2693,13 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               ...baseActionLog,
               level: "WARN",
               code: "request.upstream_retry",
-              providerName: ctx.activeProvider?.name,
+              providerName: ctx.activeProvider?.name || responseData?.provider?.name || currentAttempt.providerId,
               modelId: currentAttempt.modelId,
               statusCode: streamAvailabilityStatus,
+              attempt: attemptCount,
+              maxAttempts,
               reason: "stream_availability_funnel_fallback",
+              preserveAttemptCount: false,
             });
             currentAttempt = errorFallback.newAttempt;
             ctx.currentAttempt = currentAttempt;
@@ -2720,7 +2789,10 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               providerName: ctx.activeProvider?.name,
               modelId: currentAttempt.modelId,
               statusCode: syntheticStatus,
+              attempt: attemptCount,
+              maxAttempts,
               reason: `stream_${retryClass}_funnel_fallback`,
+              preserveAttemptCount: false,
             });
             currentAttempt = errorFallback.newAttempt;
             ctx.currentAttempt = currentAttempt;
@@ -2761,7 +2833,10 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               providerName: ctx.activeProvider?.name,
               modelId: currentAttempt.modelId,
               statusCode: streamAvailabilityStatus,
+              attempt: attemptCount,
+              maxAttempts,
               reason: "stream_status_funnel_fallback",
+              preserveAttemptCount: false,
             });
             currentAttempt = errorFallback.newAttempt;
             ctx.currentAttempt = currentAttempt;

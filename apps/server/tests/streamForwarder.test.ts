@@ -42,6 +42,13 @@ function createControlledStream() {
 
   return {
     stream,
+    enqueueRaw(raw: string) {
+      try {
+        controller.enqueue(encoder.encode(raw));
+      } catch (err: any) {
+        if (err?.code !== "ERR_INVALID_STATE") throw err;
+      }
+    },
     enqueueSse(data: any) {
       try {
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
@@ -654,6 +661,53 @@ describe("first-token / stream read timeouts", () => {
     expect(result.gotFirstChunk).toBe(true);
     expect(result.terminalError?.statusCode).toBe(504);
     expect(result.terminalError?.message).toBe(STREAM_CHUNK_TIMEOUT_MESSAGE);
+  });
+
+  it("treats Anthropic thinking_delta as satisfying first-token SLA without marking visible answer", async () => {
+    vi.useFakeTimers();
+    const { reply, writes } = createReply();
+    const upstream = createControlledStream();
+
+    const resultPromise = forwardSSEStreamTransparent(
+      reply,
+      upstream.stream,
+      undefined,
+      undefined,
+      120,
+      "anthropic",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "anthropic",
+      40,
+    );
+
+    upstream.enqueueRaw(
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", role: "assistant", content: [] } })}\n\n` +
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } })}\n\n` +
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "deep thought" } })}\n\n`,
+    );
+    await flushMicrotasks();
+
+    // Advance past firstChunkTimeoutMs (40ms) but below streamTimeoutMs (120ms):
+    // thinking_delta must have satisfied the first-token SLA.
+    await vi.advanceTimersByTimeAsync(60);
+
+    upstream.enqueueRaw(
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "final answer" } })}\n\n` +
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    );
+    upstream.close();
+
+    const result = await resultPromise;
+    expect(result.gotFirstChunk).toBe(true);
+    expect(result.terminalError).toBeUndefined();
+    expect(result.visibleClientOutputSent).toBe(true);
+    expect(writes.join("")).toContain("deep thought");
+    expect(writes.join("")).toContain("final answer");
   });
 });
 

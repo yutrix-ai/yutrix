@@ -433,6 +433,110 @@ describe("executeGatewayRequest refuses rescue after client disconnect", () => {
 
     expect(fallback.checkErrorFallback).toHaveBeenCalledTimes(1);
     expect(upstream.executeUpstreamFetch).toHaveBeenCalledTimes(2);
-    expect(logPayloads().some((e: any) => e.reason === "stream_availability_funnel_fallback")).toBe(true);
+    const retryEvent = logPayloads().find((e: any) => e.reason === "stream_availability_funnel_fallback");
+    expect(retryEvent).toBeDefined();
+    expect(retryEvent.attempt).toBeTypeOf("number");
+    expect(retryEvent.maxAttempts).toBeTypeOf("number");
+    expect(retryEvent.preserveAttemptCount).toBe(false);
+    const retryLine = renderActionLogServerLine(
+      { ...retryEvent, id: "2", timestamp: "2026-12-03 09:38:17", params: {}, serverLine: "" } as any,
+      "2026-12-03 09:38:17",
+    );
+    expect(retryLine).not.toContain("undefined");
+  });
+
+  it("preserves resolved usage tokens when the client disconnects after receiving stream output", async () => {
+    ctx.body = { messages: [{ role: "user", content: "hello" }], stream: true };
+    ctx.reply.raw.writeHead = vi.fn();
+    ctx.reply.raw.setHeader = vi.fn();
+    ctx.reply.raw.flushHeaders = vi.fn();
+    (gatewayResponder.handleGatewayResponse as any).mockImplementationOnce(async () => {
+      ctx.stream.gotFirstChunk = true;
+      ctx.stream.accumulatedCompletionText = "Partial answer streamed before abort";
+      (ctx as any)._responseData.roundStreamUsage = {
+        usage: { prompt_tokens: 1234, completion_tokens: 56 },
+      };
+      return {
+        isLengthTruncated: false,
+        terminalError: clientClosedTerminal(),
+        terminalEventSent: false,
+        meaningfulClientOutputSent: true,
+        accumulatedCompletionText: "Partial answer streamed before abort",
+        accumulatedReasoningText: "",
+        accumulatedToolArgs: {},
+      };
+    });
+
+    await executeGatewayRequest(ctx, controller, 2, logAction, abortHandlers);
+
+    const closedEvent = logPayloads().find((e: any) => e.code === "request.client_closed");
+    expect(closedEvent).toBeDefined();
+    expect(closedEvent.statusCode).toBe(200);
+    expect(closedEvent.promptTokens).toBe(1234);
+    expect(closedEvent.completionTokens).toBe(56);
+    expect(closedEvent.totalTokens).toBe(1290);
+    expect(ctx.stream.promptTokens).toBe(1234);
+    expect(ctx.stream.completionTokens).toBe(56);
+  });
+
+  it("renders request.upstream_retry, request.timeout_eject.probe, and legacy action logs without undefined or dropped details", () => {
+    const retryLine = renderActionLogServerLine(
+      {
+        id: "r1",
+        timestamp: "2026-12-03 09:36:05",
+        level: "WARN",
+        code: "request.upstream_retry",
+        params: {},
+        serverLine: "",
+        requestId: "req-1",
+        providerName: "OpenRouter",
+        modelId: "openrouter/free",
+        statusCode: 504,
+        reason: "timeout_eject_skip_l0",
+      } as any,
+      "2026-12-03 09:36:05",
+    );
+    expect(retryLine).not.toContain("undefined");
+    expect(retryLine).toContain("reason=timeout_eject_skip_l0");
+
+    const probeLine = renderActionLogServerLine(
+      {
+        id: "p1",
+        timestamp: "2026-12-03 09:36:06",
+        level: "INFO",
+        code: "request.timeout_eject.probe",
+        params: {},
+        serverLine: "",
+        requestId: "req-1",
+        providerName: "OpenRouter",
+        modelId: "openrouter/free",
+        ok: true,
+        statusCode: 200,
+        latencyMs: 320,
+        message: "L0 probe succeeded, ejection cleared",
+      } as any,
+      "2026-12-03 09:36:06",
+    );
+    expect(probeLine).toContain("Timeout eject probe requestId=req-1");
+    expect(probeLine).toContain("ok=true status=200 latency=320ms");
+
+    const legacyLine = renderActionLogServerLine(
+      {
+        id: "l1",
+        timestamp: "2026-12-03 09:36:21",
+        level: "WARN",
+        code: "legacy.log",
+        params: {},
+        serverLine: "",
+        action: "路由错误降级",
+        requestId: "req-2",
+        providerName: "OpenRouter",
+        modelId: "openrouter/free",
+        fallbackReason: "切换到 L1",
+      } as any,
+      "2026-12-03 09:36:21",
+    );
+    expect(legacyLine).toContain("requestId=req-2");
+    expect(legacyLine).toContain("reason=切换到 L1");
   });
 });

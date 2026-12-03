@@ -234,12 +234,29 @@ export async function finalizeStreamLog(
   }
 
   const usageForLog = await resolveFinalStreamUsage(ctx);
-  const totalTokens = ctx.continuity.promptTokens + ctx.continuity.completionTokens;
+  const hasCommittedUsage = (ctx.continuity.committedRoundIds?.size ?? 0) > 0;
+  const shouldFallbackToUsageForLog =
+    !hasCommittedUsage
+    && options.usageStatus !== "failed"
+    && statusCode >= 200
+    && statusCode < 300
+    && ctx.continuity.promptTokens === 0
+    && ctx.continuity.completionTokens === 0;
+  const finalPromptTokens = shouldFallbackToUsageForLog
+    ? usageForLog.inputTokens
+    : ctx.continuity.promptTokens;
+  const finalCompletionTokens = shouldFallbackToUsageForLog
+    ? usageForLog.outputTokens
+    : ctx.continuity.completionTokens;
+  const totalTokens = finalPromptTokens + finalCompletionTokens;
   const usageStatus = options.usageStatus || ctx.continuity.usageStatus || usageForLog.usageStatus;
   const finalAttemptCost = ctx.calculateCostForTokens(
-    ctx.continuity.promptTokens,
-    ctx.continuity.completionTokens,
+    finalPromptTokens,
+    finalCompletionTokens,
   ) || 0;
+
+  ctx.stream.promptTokens = finalPromptTokens;
+  ctx.stream.completionTokens = finalCompletionTokens;
 
   const responseData = (ctx as any)._responseData;
   const finalStreamLog = {
@@ -247,8 +264,8 @@ export async function finalizeStreamLog(
     id: ctx.reqLogId,
     userId: ctx.auth.userId,
     statusCode,
-    inputTokens: ctx.continuity.promptTokens,
-    outputTokens: ctx.continuity.completionTokens,
+    inputTokens: finalPromptTokens,
+    outputTokens: finalCompletionTokens,
     totalTokens,
     latencyMs: Date.now() - ctx.startTime,
     ttftMs: ctx.stream.ttft,
@@ -287,8 +304,8 @@ export async function finalizeStreamLog(
   ctx.streamLogFinalized = true;
 
   return {
-    promptTokens: ctx.continuity.promptTokens,
-    completionTokens: ctx.continuity.completionTokens,
+    promptTokens: finalPromptTokens,
+    completionTokens: finalCompletionTokens,
     totalTokens,
     usageStatus,
   };
