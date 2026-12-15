@@ -38,6 +38,8 @@
         "timeout_eject": {
           "probe": "Timeout eject probe requestId={{requestId}} provider={{providerName}} model={{modelId}} ok={{ok}} status={{statusCode}} latency={{latencyMs}}ms msg={{message}}"
         },
+        "context_compressed": "Context compressed requestId={{requestId}} model={{modelId}} compressor={{compressorModelId}} tokens={{estimatedTokens}}->{{afterTokens}} limit={{modelLimit}} fill={{fillPercent}}% olderTurns={{olderTurns}} reason={{reason}}",
+        "context_compress_failed": "Context compression skipped/failed requestId={{requestId}} model={{modelId}} reason={{reason}} tokens={{estimatedTokens}} limit={{modelLimit}} fill={{fillPercent}}%",
         "protocol_adapted": "Protocol adapted (Anthropic -> OpenAI) provider={{providerName}} model={{modelId}}",
         "protocol_adapted_failed": "Protocol adaptation failed reason={{reasonText}}",
         "timeout": "Request timeout provider={{providerName}} model={{modelId}}",
@@ -238,6 +240,10 @@
         "strictUsageDesc": "When enabled, token usage is calculated precisely for all requests",
         "unknownHostFallback": "Allow Unknown Host Fallback",
         "unknownHostFallbackDesc": "Process requests with default route when host is unconfigured",
+        "contextCompressTitle": "Automatic context compression",
+        "contextCompressDesc": "When a target model has a configured context window and a request reaches this threshold, older history is automatically compressed (including multimodal requests with images). System prompts and the last two turns (with images) are kept verbatim; older images are captioned by a vision model before summarizing.",
+        "contextCompressFillPercent": "Auto-compress threshold (%)",
+        "contextCompressFillPercentHint": "Trigger automatic compression once input reaches this percentage of the model's context window. Range 10–100, default 80. Models without a configured context window are not pre-compressed.",
         "loopGuardTitle": "Tool-loop circuit breaker",
         "loopGuardDesc": "Stop runaway tool continuations that repeat the same error or ping-pong between two errors. Turning this off disables hard-stop.",
         "loopGuardEnabled": "Enable tool-loop hard-stop",
@@ -704,7 +710,7 @@
     },
     "modelList": {
       "title": "Model List",
-      "description": "Available models for this provider, synced automatically. Context window drives long-context strategy routing; max output only clamps request max_tokens.",
+      "description": "Available models for this provider, synced automatically. Context window triggers automatic context compression (at the configured system ratio, default 80%) and long-context fallback; max output only clamps request max_tokens.",
       "refresh": "Refresh Models",
       "refreshing": "Refreshing...",
       "enableAll": "Enable All",
@@ -724,7 +730,7 @@
         "outputPrice": "Output $/1M"
       },
       "hints": {
-        "contextWindow": "Total model context window for long-context strategy routing. Leave empty to skip preemptive override and rely on upstream error fallback.",
+        "contextWindow": "Total model context window. Triggers automatic history compression (including image requests) at the configured system ratio (default 80%). Leave empty to skip preemptive compression and handle upstream overflow only.",
         "maxOutput": "Only clamps request max_tokens; not used for context routing."
       },
       "placeholders": {
@@ -892,11 +898,7 @@
       "configureTarget": "Configure Target",
       "searchPlaceholder": "Search provider or model...",
       "noResults": "No matching providers or models found",
-      "clearSelection": "Clear Selection",
-      "overflowAction": "When over limit",
-      "overflowActionHint": "At 80% of the window: hop to the long-context model, or compress history and stay on this model. Compression keeps the last two turns, images included, and asks this layer's vision model to describe older images.",
-      "overflowLong": "Use long context",
-      "overflowCompress": "Compress in place"
+      "clearSelection": "Clear Selection"
     },
     "placeholders": {
       "name": "e.g., Default OpenAI Route",

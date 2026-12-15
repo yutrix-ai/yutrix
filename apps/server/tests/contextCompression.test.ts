@@ -1,20 +1,28 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { migrate } from "drizzle-orm/libsql/migrator";
+import { eq } from "drizzle-orm";
 import {
   applyContextSummary,
   buildCompressorTranscript,
   listImageParts,
   planContextCompression,
+  planToolExchangeCompression,
   reachesCompressFill,
   readLayerOverflowAction,
   selectImagesForCaption,
   SUMMARY_MARKER,
   toCaptionPart,
 } from "../src/routes/gateway/contextCompression";
+import {
+  applyContextCompressConfig,
+  CONTEXT_COMPRESS_SETTING_KEYS,
+  resetContextCompressConfigForTests,
+  resolveContextCompressConfig,
+} from "../src/services/contextCompressionConfig";
 
 describe("context compression plan", () => {
   const history = {
@@ -110,13 +118,85 @@ describe("context compression plan", () => {
     expect(anthropicPart.source.data).toBe("QQQ");
   });
 
-  it("triggers at 80% of the configured window and defaults the layer switch to long context", () => {
+  it("triggers at the configured fill ratio and always reports compress for legacy layers", () => {
     expect(reachesCompressFill(8000, 10000)).toBe(true);
     expect(reachesCompressFill(7999, 10000)).toBe(false);
+    expect(reachesCompressFill(5000, 10000, 0.5)).toBe(true);
+    expect(reachesCompressFill(4999, 10000, 0.5)).toBe(false);
     expect(reachesCompressFill(5000, 0)).toBe(false);
     expect(readLayerOverflowAction({ targets: [{ overflowAction: "compress" }] }, 0)).toBe("compress");
-    expect(readLayerOverflowAction({ targets: [{}] }, 0)).toBe("long_context");
-    expect(readLayerOverflowAction({ targets: "[]" }, 0)).toBe("long_context");
+    expect(readLayerOverflowAction({ targets: [{ overflowAction: "long_context" }] }, 0)).toBe("compress");
+    expect(readLayerOverflowAction({ targets: [{}] }, 0)).toBe("compress");
+    expect(readLayerOverflowAction({ targets: "[]" }, 0)).toBe("compress");
+  });
+
+  it("resolves contextCompressFillPercent defaults, clamping, and invalid values", () => {
+    const key = CONTEXT_COMPRESS_SETTING_KEYS.fillPercent;
+    expect(resolveContextCompressConfig()).toEqual({ fillPercent: 80, fillRatio: 0.8 });
+    expect(resolveContextCompressConfig({})).toEqual({ fillPercent: 80, fillRatio: 0.8 });
+    expect(resolveContextCompressConfig({ [key]: "65" })).toEqual({ fillPercent: 65, fillRatio: 0.65 });
+    expect(resolveContextCompressConfig({ [key]: "5" })).toEqual({ fillPercent: 10, fillRatio: 0.1 });
+    expect(resolveContextCompressConfig({ [key]: "120" })).toEqual({ fillPercent: 100, fillRatio: 1 });
+    for (const invalid of ["", "0", "-10", "80.5", "abc"]) {
+      expect(resolveContextCompressConfig({ [key]: invalid })).toEqual({ fillPercent: 80, fillRatio: 0.8 });
+    }
+  });
+
+  it("splits long single-turn tool loops into atomic exchanges and avoids double assistant/user", () => {
+    const toolLoop = {
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "investigate" },
+        { role: "assistant", content: "", tool_calls: [{ id: "1", function: { name: "ls" } }] },
+        { role: "tool", tool_call_id: "1", content: "a.ts" },
+        { role: "assistant", content: "", tool_calls: [{ id: "2", function: { name: "read" } }] },
+        { role: "tool", tool_call_id: "2", content: "const a = 1;" },
+        { role: "assistant", content: "", tool_calls: [{ id: "3", function: { name: "grep" } }] },
+        { role: "tool", tool_call_id: "3", content: "match" },
+        { role: "assistant", content: "", tool_calls: [{ id: "4", function: { name: "test" } }] },
+        { role: "tool", tool_call_id: "4", content: "ok" },
+      ],
+    };
+    expect(planContextCompression(toolLoop)).toBeNull();
+    const plan = planToolExchangeCompression(toolLoop);
+    expect(plan).not.toBeNull();
+    expect(plan!.kept.map((m) => m.role)).toEqual(["assistant", "tool", "assistant", "tool"]);
+    expect((plan!.kept[0] as any).tool_calls[0].id).toBe("3");
+
+    const applied = applyContextSummary(toolLoop, "Checked a.ts.", plan!);
+    expect(applied.messages.map((m: any) => m.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "tool",
+      "assistant",
+      "tool",
+    ]);
+    expect(applied.messages[1].content).toContain(SUMMARY_MARKER);
+  });
+
+  it("keeps image numbering aligned when images are nested inside tool_result blocks", () => {
+    const older = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "NESTED1" } }],
+          },
+          { type: "image_url", image_url: { url: "data:image/png;base64,TOP2" } },
+        ],
+      },
+    ];
+    expect(listImageParts(older).map((i) => i.index)).toEqual([1, 2]);
+    const transcript = buildCompressorTranscript(older, {
+      captioned: new Set([2]),
+      text: "[image 2]\nTop-level screenshot",
+    });
+    expect(transcript).toContain("[tool_result t1] [image omitted]");
+    expect(transcript).toContain("[image 2 described below]");
+    expect(transcript).not.toContain("NESTED1");
   });
 });
 
@@ -232,7 +312,6 @@ describe("context compression gateway", () => {
         modelId: "vis-1",
         weight: 100,
         retryCount: 0,
-        overflowAction: "compress",
         strategyRoutingEnabled: true,
         strategyRoutingRules: JSON.stringify([
           { providerId: provId, providerProtocol: "openai", modelId: "vis-1", taskType: "vision", enabled: true },
@@ -252,7 +331,12 @@ describe("context compression gateway", () => {
     });
   });
 
+  afterEach(() => {
+    resetContextCompressConfigForTests();
+  });
+
   afterAll(async () => {
+    resetContextCompressConfigForTests();
     await fastify.close();
     vi.unstubAllGlobals();
   });
@@ -380,5 +464,206 @@ describe("context compression gateway", () => {
     expect(JSON.stringify(requests[2])).toContain(SUMMARY_MARKER);
     expect(JSON.stringify(requests[2])).toContain("NEWIMG");
     expect(JSON.stringify(requests[2])).not.toContain("OLDIMG");
+  });
+
+  it("honors the system-configured compression ratio", async () => {
+    const requests: any[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body || "{}"));
+      requests.push(reqBody);
+      if (reqBody.model === "lc-a") {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "## Goal\nCompact at 50%." } }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        id: "chatcmpl-ratio",
+        object: "chat.completion",
+        created: Date.now(),
+        model: reqBody.model,
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    // ~5.5K-6K tokens: below default 80% of 10000, above 50% of 10000.
+    const makePayload = () => ({
+      model: "vis-1",
+      stream: false,
+      messages: [
+        ...Array.from({ length: 6 }, (_, i) => ({
+          role: i % 2 === 0 ? "user" : "assistant",
+          content: `ratio turn ${i} ` + "x".repeat(700),
+        })),
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "check" },
+            { type: "image_url", image_url: { url: "data:image/png;base64,RATIOIMG" } },
+          ],
+        },
+      ],
+    });
+
+    const atDefault = await fastify.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      payload: makePayload(),
+    });
+    expect(atDefault.statusCode).toBe(200);
+    expect(requests.map((r) => r.model)).toEqual(["vis-1"]);
+
+    requests.length = 0;
+    applyContextCompressConfig({ fillPercent: 50, fillRatio: 0.5 });
+    const atFifty = await fastify.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      payload: makePayload(),
+    });
+    expect(atFifty.statusCode).toBe(200);
+    expect(requests.map((r) => r.model)).toEqual(["lc-a", "vis-1"]);
+    expect(JSON.stringify(requests[1])).toContain(SUMMARY_MARKER);
+    expect(JSON.stringify(requests[1])).toContain("RATIOIMG");
+  });
+
+  it("auto-compresses multimodal history on classic routes using the current model", async () => {
+    const originalRows = await db
+      .select()
+      .from(schema.endpointRoutes)
+      .where(eq(schema.endpointRoutes.id, "compress-route"));
+    const original = originalRows[0];
+    await db
+      .update(schema.endpointRoutes)
+      .set({
+        routingMode: "classic",
+        targets: JSON.stringify([{
+          providerId: provId,
+          providerProtocol: "openai",
+          modelId: "vis-1",
+          weight: 100,
+          strategyRoutingEnabled: false,
+          strategyRoutingRules: [],
+        }]),
+      })
+      .where(eq(schema.endpointRoutes.id, "compress-route"));
+
+    try {
+      const requests: any[] = [];
+      vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+        const reqBody = JSON.parse(String(init?.body || "{}"));
+        requests.push(reqBody);
+        const firstText = JSON.stringify(reqBody.messages?.[0]?.content ?? "");
+        if (firstText.includes("Describe each attached image")) {
+          return new Response(JSON.stringify({
+            choices: [{ message: { content: "[image 1]\nClassic error screenshot" } }],
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (firstText.includes("You are compacting the earlier part of a conversation")) {
+          return new Response(JSON.stringify({
+            choices: [{ message: { content: "## Errors\nClassic error screenshot" } }],
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({
+          id: "chatcmpl-classic",
+          object: "chat.completion",
+          created: Date.now(),
+          model: reqBody.model,
+          choices: [{ index: 0, message: { role: "assistant", content: "classic ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      });
+
+      const response = await fastify.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        payload: {
+          model: "vis-1",
+          stream: false,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "old" },
+                { type: "image_url", image_url: { url: "data:image/png;base64,CLASSIC_OLD" } },
+              ],
+            },
+            ...Array.from({ length: 7 }, (_, i) => ({
+              role: i % 2 === 0 ? "assistant" : "user",
+              content: `classic ${i} ` + "x".repeat(2000),
+            })),
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "new" },
+                { type: "image_url", image_url: { url: "data:image/png;base64,CLASSIC_NEW" } },
+              ],
+            },
+          ],
+        },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(requests.map((r) => r.model)).toEqual(["vis-1", "vis-1", "vis-1"]);
+      expect(JSON.stringify(requests[2])).toContain(SUMMARY_MARKER);
+      expect(JSON.stringify(requests[2])).toContain("CLASSIC_NEW");
+      expect(JSON.stringify(requests[2])).not.toContain("CLASSIC_OLD");
+    } finally {
+      await db
+        .update(schema.endpointRoutes)
+        .set({ routingMode: original.routingMode, targets: original.targets })
+        .where(eq(schema.endpointRoutes.id, "compress-route"));
+    }
+  });
+
+  it("compresses an oversized single-turn agent tool loop without splitting tool pairs", async () => {
+    const requests: any[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body || "{}"));
+      requests.push(reqBody);
+      if (reqBody.model === "lc-a") {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "## Done\nRan earlier tool calls." } }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        id: "chatcmpl-tool",
+        object: "chat.completion",
+        created: Date.now(),
+        model: reqBody.model,
+        choices: [{ index: 0, message: { role: "assistant", content: "finished" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const messages: any[] = [{ role: "user", content: "debug the build" }];
+    for (let i = 1; i <= 5; i++) {
+      messages.push({
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: `call_${i}`, type: "function", function: { name: "run", arguments: "{}" } }],
+      });
+      messages.push({
+        role: "tool",
+        tool_call_id: `call_${i}`,
+        content: `output ${i} ` + "y".repeat(6000),
+      });
+    }
+
+    const response = await fastify.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      payload: { model: "vis-1", stream: false, messages },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(requests.map((r) => r.model)).toEqual(["lc-a", "vis-1"]);
+    const forwarded = requests[1];
+    expect(forwarded.messages.map((m: any) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"]);
+    expect(forwarded.messages[0].content).toContain(SUMMARY_MARKER);
+    expect(forwarded.messages[1].tool_calls[0].id).toBe("call_4");
   });
 });

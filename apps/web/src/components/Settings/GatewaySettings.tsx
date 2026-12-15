@@ -14,6 +14,10 @@ export const LOOP_GUARD_SETTING_UI_DEFAULTS: Record<string, string> = {
   loopGuardContinuationMaxAgeHours: "2",
 };
 
+export const CONTEXT_COMPRESS_SETTING_UI_DEFAULTS: Record<string, string> = {
+  contextCompressFillPercent: "80",
+};
+
 interface GatewaySettingsProps {
   settings: Record<string, string>;
   updateSetting: (key: string, value: string) => void;
@@ -87,6 +91,41 @@ export function GatewaySettings({ settings, updateSetting, updateBoolean }: Gate
                 updateBoolean("allowUnknownHostFallback", checked)
               }
             />
+          </div>
+        </div>
+
+        <div className="space-y-4 border-t border-border pt-4">
+          <div>
+            <h3 className="text-sm font-medium text-foreground">
+              {t("settings.sections.gateway.contextCompressTitle", "上下文自动压缩")}
+            </h3>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {t(
+                "settings.sections.gateway.contextCompressDesc",
+                "当目标模型设置了最大上下文且请求达到设定比例时，自动压缩更早的对话历史（含图片的多模态请求同样适用）。压缩会保留系统提示词与最近两轮（含图片），更早的图片会先由视觉模型生成描述后再摘要。",
+              )}
+            </p>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <FormField
+              label={t("settings.sections.gateway.contextCompressFillPercent", "自动压缩触发比例（%）")}
+              hint={t(
+                "settings.sections.gateway.contextCompressFillPercentHint",
+                "达到模型最大上下文的该百分比时触发自动压缩。范围 10–100，默认 80。未设置最大上下文的模型不会预触发。",
+              )}
+            >
+              <Input
+                id="contextCompressFillPercent"
+                type="number"
+                inputMode="numeric"
+                min={10}
+                max={100}
+                value={settings.contextCompressFillPercent ?? CONTEXT_COMPRESS_SETTING_UI_DEFAULTS.contextCompressFillPercent}
+                onChange={(e) => updateSetting("contextCompressFillPercent", e.target.value)}
+                placeholder="80"
+              />
+            </FormField>
           </div>
         </div>
 

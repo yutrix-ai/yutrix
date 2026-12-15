@@ -7,6 +7,7 @@ export type AuditInsertQueuePayload = {
   requestId?: string | null;
   id?: string | null;
   inputText?: string | null;
+  parsedInput?: any;
 };
 
 const insertQueues = new Map<string, Promise<void>>();
@@ -23,7 +24,7 @@ export function resolveAuditInsertQueueKey(payload: AuditInsertQueuePayload): st
   if (client) return `${userId}::client:${client}`;
 
   try {
-    const parsed = tryParseJson(payload.inputText);
+    const parsed = payload.parsedInput !== undefined ? payload.parsedInput : tryParseJson(payload.inputText);
     const root = extractConversationRoot(getMessagesFromParsedRequest(parsed));
     if (root) return `${userId}::root:${root}`;
   } catch {

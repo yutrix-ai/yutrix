@@ -1,4 +1,5 @@
 import type { ProxyAgent } from "undici";
+import { getCachedProxyAgent } from "../../utils/proxyAgent";
 import {
   FIRST_TOKEN_TIMEOUT_MESSAGE,
   STREAM_CHUNK_TIMEOUT_MESSAGE,
@@ -37,15 +38,8 @@ type TimeoutEjectRecord = {
   probeSpec?: TimeoutEjectProbeSpec;
 };
 
-const probeProxyAgentCache = new Map<string, ProxyAgent>();
 async function getProbeProxyAgent(proxyUrl: string): Promise<ProxyAgent> {
-  let agent = probeProxyAgentCache.get(proxyUrl);
-  if (!agent) {
-    const { ProxyAgent: PA } = await import("undici");
-    agent = new PA(proxyUrl);
-    probeProxyAgentCache.set(proxyUrl, agent);
-  }
-  return agent;
+  return getCachedProxyAgent(proxyUrl);
 }
 
 export function isNoAnswerTimeoutFailure(input: {

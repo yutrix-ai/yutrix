@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
 import type { ProxyAgent } from "undici";
+import { getCachedProxyAgent } from "../../utils/proxyAgent";
 import type { UpstreamResponseData } from "./types";
 import { detectProviderUsagePresence, extractCompletionText, captureRoundOutputSnapshot } from "../../utils/gatewayContent";
 import { readUpstreamError } from "../../utils/gatewayError";
@@ -19,16 +20,9 @@ export const fetchContextStorage = new AsyncLocalStorage<{
   upstreamProxyUrl?: string;
 }>();
 
-// Cache ProxyAgent instances to reuse TCP connections (keep-alive)
-const proxyAgentCache = new Map<string, ProxyAgent>();
+// Reuse cached HTTP/1.1 ProxyAgent instances (see utils/proxyAgent.ts).
 async function getProxyAgent(proxyUrl: string): Promise<ProxyAgent> {
-  let agent = proxyAgentCache.get(proxyUrl);
-  if (!agent) {
-    const { ProxyAgent: PA } = await import("undici");
-    agent = new PA(proxyUrl);
-    proxyAgentCache.set(proxyUrl, agent);
-  }
-  return agent;
+  return getCachedProxyAgent(proxyUrl);
 }
 
 const originalFetch = globalThis.fetch;

@@ -85,7 +85,7 @@ function ModelRow({ model, onChange }: { model: any; onChange: (field: string, v
             placeholder={t("providers.modelList.placeholders.uncapped", "不限")}
             title={t(
               "providers.modelList.hints.contextWindow",
-              "模型总上下文窗口，用于长上下文策略路由。留空则不预判，依赖上游错误后 fallback。",
+              "模型总上下文窗口。达到系统配置比例（默认 80%）时自动压缩历史上下文（含图片请求）；留空则不预触发，仅在上游报错后处理。",
             )}
             className="h-9 w-28 text-center text-sm font-medium bg-background border-zinc-200 dark:border-zinc-800 rounded-md focus-visible:ring-primary"
           />
@@ -243,7 +243,7 @@ export function ProviderModelsModal({ open, onOpenChange, provider, onRefreshSuc
           <DialogDescription>
             {t(
               "providers.modelList.description",
-              "精细化配置该供应商下的所有可用模型。「最大上下文」用于长上下文策略路由；「最大输出」仅裁剪请求 max_tokens。",
+              "精细化配置该供应商下的所有可用模型。「最大上下文」用于触发自动上下文压缩（按系统配置比例，默认 80%）及长上下文兜底；「最大输出」仅裁剪请求 max_tokens。",
             )}
           </DialogDescription>
         </DialogHeader>

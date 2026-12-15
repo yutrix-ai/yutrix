@@ -115,6 +115,14 @@ export function renderActionLogServerLine(
     return `${timestamp} ${event.level} Long context override applied requestId=${event.requestId} originalTask=${event.originalTaskType} originalModel=${event.originalModelId} targetModel=${event.targetModelId} inputTokens=${event.estimatedTokens} limit=${event.modelLimit}`;
   }
 
+  if (code === "request.context_compressed") {
+    return `${timestamp} ${event.level} Context compressed requestId=${event.requestId} model=${event.modelId} compressor=${event.compressorModelId} tokens=${event.estimatedTokens ?? "-"}->${event.afterTokens ?? "-"} limit=${event.modelLimit ?? "-"} fill=${event.fillPercent ?? "-"}% olderTurns=${event.olderTurns ?? "-"} reason=${event.reason ?? "-"}`;
+  }
+
+  if (code === "request.context_compress_failed") {
+    return `${timestamp} ${event.level} Context compression skipped/failed requestId=${event.requestId} model=${event.modelId} reason=${event.reason ?? "-"} tokens=${event.estimatedTokens ?? "-"} limit=${event.modelLimit ?? "-"} fill=${event.fillPercent ?? "-"}%`;
+  }
+
   if (code === "request.openrouter.unsupported_server_tool_removed") {
     return `${timestamp} ${event.level} OpenRouter removed unsupported server-tool shorthand requestId=${event.requestId} provider=${event.providerName} model=${event.modelId} removed=${Array.isArray(event.removedToolNames) ? event.removedToolNames.join(",") : event.removedToolNames} remainingTools=${event.remainingToolCount}`;
   }

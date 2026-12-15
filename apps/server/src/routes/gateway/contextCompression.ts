@@ -1,53 +1,61 @@
 /**
- * In-place context compression.
+ * Automatic in-place context compression.
  *
- * When a strategy layer's overflow action is "compress" and the estimated input
- * reaches 80% of that model's configured window, older turns are summarized and
- * the request stays on the same model. The summary follows the same cut the
- * major agent stacks use (Claude compaction, session-memory cookbook):
- * system prompt stays, the last two turns stay word for word (images included),
- * a tool call and its result are never split, and the summary keeps goals,
- * corrections, identifiers, and errors instead of a vague paraphrase.
- * Older images are not sent to the text compressor. The newest of them, as many
- * as the layer's vision model can hold, are described by that vision model and
- * the description is folded into the summary.
+ * Whenever a target model has a configured context window and the estimated
+ * input reaches the system-configured fill ratio (default 80%), older turns
+ * (or earlier atomic tool-call exchanges in long single-turn agent loops) are
+ * summarized and the request stays on the same model — for both strategy and
+ * classic routes, and for multimodal requests containing images.
+ *
+ * The system prompt stays, the last two turns stay word for word (images
+ * included), and a tool call and its result are never split. Older images are
+ * not sent to the text compressor: the newest of them that fit are described by
+ * the layer's vision model (or the current model on classic routes) and folded
+ * into the summary.
  */
 import { db } from "../../db";
 import { providerApiKeys, providerModels, providers } from "../../db/schema";
 import { and, eq } from "drizzle-orm";
 import { decryptText } from "../../utils/crypto";
 import { cloneJsonSharingStrings } from "../../utils/shareClone";
+import { isImageNode } from "../../utils/multimodal";
 import { getStrategyRuleForLayer } from "../../services/strategyRouting";
+import { isClassicRoutingMode } from "../../services/opcAgentRouting";
+import { DEFAULT_CONTEXT_COMPRESS_FILL_PERCENT } from "../../services/contextCompressionConfig";
 import { findLongContextTarget } from "./longContextChain";
-import { estimateMultimodalInputUsage, ROUTING_IMAGE_TOKEN_BUDGET } from "./inputTokenLimit";
+import { estimateInputTokensRough, estimateMultimodalInputUsage, ROUTING_IMAGE_TOKEN_BUDGET } from "./inputTokenLimit";
 import { fitsContextBudget, resolveModelContextWindow } from "./gatewayExecutorUtils";
+import { fetchContextStorage } from "./upstream";
 
-export const COMPRESS_FILL_RATIO = 0.8;
+export const COMPRESS_FILL_RATIO = DEFAULT_CONTEXT_COMPRESS_FILL_PERCENT / 100;
 export const KEPT_TAIL_TURNS = 2;
+const KEPT_TAIL_EXCHANGES = 2;
+const MIN_EXCHANGES_FOR_SPLIT = 4;
 export const SUMMARY_MARKER = "[yutrix-context-summary]";
-/** Most recent older images sent to the layer's vision model. The rest are noted as omitted. */
+/** Most recent older images sent to the vision model. The rest are noted as omitted. */
 export const MAX_OLDER_IMAGE_CAPTIONS = 4;
 const SUMMARY_MAX_TOKENS = 1500;
 const CAPTION_MAX_TOKENS = 800;
 const CAPTION_PROMPT_TOKENS = 400;
 const COMPRESSOR_TIMEOUT_MS = 45_000;
+const TRANSCRIPT_TRUNCATION_MARKER = "\n\n[... earlier transcript truncated to fit compressor window ...]\n\n";
 
 export type OverflowAction = "long_context" | "compress";
 
-export function readLayerOverflowAction(route: any, layerIndex: number): OverflowAction {
-  let targets: any[] = [];
-  try {
-    const parsed = typeof route?.targets === "string" ? JSON.parse(route.targets) : route?.targets;
-    targets = Array.isArray(parsed) ? parsed : [];
-  } catch {
-    targets = [];
-  }
-  const raw = targets[layerIndex]?.overflowAction;
-  return raw === "compress" ? "compress" : "long_context";
+/**
+ * Route-level overflow choice has been retired in favor of global automatic
+ * compression at the system-configured ratio. Legacy stored fields are ignored.
+ */
+export function readLayerOverflowAction(_route: any, _layerIndex: number): OverflowAction {
+  return "compress";
 }
 
-export function reachesCompressFill(estimatedTokens: number, contextLimit: number): boolean {
-  return contextLimit > 0 && estimatedTokens >= Math.floor(contextLimit * COMPRESS_FILL_RATIO);
+export function reachesCompressFill(
+  estimatedTokens: number,
+  contextLimit: number,
+  fillRatio: number = COMPRESS_FILL_RATIO,
+): boolean {
+  return contextLimit > 0 && estimatedTokens >= Math.floor(contextLimit * fillRatio);
 }
 
 type ChatMessage = { role?: string; content?: any; tool_calls?: any[] };
@@ -107,14 +115,54 @@ export function planContextCompression(body: any): CompressionPlan | null {
   };
 }
 
+function isToolResponseMessage(message: ChatMessage): boolean {
+  return message?.role === "tool" || (message?.role === "user" && hasToolResult(message.content));
+}
+
+/**
+ * Group messages into atomic exchanges where each assistant message stays
+ * attached to its immediately following tool/tool_result responses.
+ */
+function splitAtomicExchanges(messages: ChatMessage[]): ChatMessage[][] {
+  const exchanges: ChatMessage[][] = [];
+  let current: ChatMessage[] = [];
+  for (const message of messages) {
+    if (!isToolResponseMessage(message) && current.length > 0) {
+      exchanges.push(current);
+      current = [];
+    }
+    current.push(message);
+  }
+  if (current.length > 0) exchanges.push(current);
+  return exchanges;
+}
+
+/**
+ * Fallback split for long agent tool loops where the whole conversation has at
+ * most two natural user turns but many assistant+tool exchanges.
+ */
+export function planToolExchangeCompression(body: any): CompressionPlan | null {
+  const messages: ChatMessage[] = Array.isArray(body?.messages) ? body.messages : [];
+  if (messages.length === 0) return null;
+  const systemMessages = messages.filter(isSystemLike);
+  const conversation = messages.filter((message) => !isSystemLike(message));
+  const exchanges = splitAtomicExchanges(conversation);
+  if (exchanges.length < MIN_EXCHANGES_FOR_SPLIT) return null;
+  const olderExchanges = exchanges.slice(0, exchanges.length - KEPT_TAIL_EXCHANGES);
+  const keptExchanges = exchanges.slice(exchanges.length - KEPT_TAIL_EXCHANGES);
+  const kept = keptExchanges.flat();
+  if (kept.length === 0 || isToolResponseMessage(kept[0])) return null;
+  return {
+    systemMessages,
+    older: olderExchanges.flat(),
+    kept,
+    olderTurns: olderExchanges.length,
+  };
+}
+
 function isImagePart(value: any): boolean {
   if (!value || typeof value !== "object") return false;
-  return (
-    value.type === "image"
-    || value.type === "image_url"
-    || value.image_url !== undefined
-    || value.source?.type === "base64"
-  );
+  return isImageNode(value) || value.source?.type === "base64";
 }
 
 export type OlderImage = { index: number; part: any };
@@ -148,6 +196,26 @@ export function selectImagesForCaption(images: OlderImage[], maxCount: number): 
   return images.slice(Math.max(0, images.length - maxCount));
 }
 
+function collectNestedImageMarkers(value: any, images: { next: number; captioned: Set<number> }): string[] {
+  const markers: string[] = [];
+  const walk = (node: any) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      node.forEach(walk);
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (isImagePart(node)) {
+      const index = images.next++;
+      markers.push(images.captioned.has(index) ? `[image ${index} described below]` : "[image omitted]");
+      return;
+    }
+    if (node.content) walk(node.content);
+  };
+  walk(value);
+  return markers;
+}
+
 function textOf(content: any, images: { next: number; captioned: Set<number> }): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -160,7 +228,10 @@ function textOf(content: any, images: { next: number; captioned: Set<number> }):
       if (typeof part?.text === "string") return part.text;
       if (part?.type === "tool_use" || part?.type === "tool_result") {
         const name = part.name || part.tool_use_id || "tool";
-        return `[${part.type} ${name}]`;
+        const nestedImages = part?.content ? collectNestedImageMarkers(part.content, images) : [];
+        return nestedImages.length > 0
+          ? `[${part.type} ${name}] ${nestedImages.join(" ")}`
+          : `[${part.type} ${name}]`;
       }
       return "";
     }).filter(Boolean).join("\n");
@@ -226,11 +297,21 @@ const CAPTION_INSTRUCTIONS = [
 ].join("\n");
 
 function imageUrlFromPart(part: any): string | null {
-  const url = part?.image_url?.url || part?.url;
+  const imageUrl = typeof part?.image_url === "string" ? part.image_url : part?.image_url?.url;
+  const url = imageUrl || part?.url || (part?.source?.type === "url" ? part.source.url : undefined);
   if (typeof url === "string" && url) return url;
   if (part?.source?.type === "base64" && typeof part.source.data === "string" && part.source.data) {
     const media = part.source.media_type || "image/png";
     return `data:${media};base64,${part.source.data}`;
+  }
+  if (
+    part?.type === "file"
+    && typeof part.data === "string"
+    && part.data
+    && typeof part.mimeType === "string"
+    && part.mimeType.startsWith("image/")
+  ) {
+    return part.data.startsWith("data:") ? part.data : `data:${part.mimeType};base64,${part.data}`;
   }
   return null;
 }
@@ -254,7 +335,8 @@ export function applyContextSummary(body: any, summary: string, plan: Compressio
   const next = cloneJsonSharingStrings(body);
   const summaryMessage = { role: "user", content: `${SUMMARY_MARKER}\n${summary.trim()}` };
   const ack = { role: "assistant", content: "Understood. Continuing from the summary and the recent turns that follow." };
-  next.messages = [...plan.systemMessages, summaryMessage, ack, ...plan.kept];
+  const bridge = plan.kept[0]?.role === "assistant" ? [summaryMessage] : [summaryMessage, ack];
+  next.messages = [...plan.systemMessages, ...bridge, ...plan.kept];
   return next;
 }
 
@@ -276,6 +358,14 @@ function readSummaryText(data: any): string {
   return "";
 }
 
+function isOpenRouterBaseUrl(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === "openrouter.ai";
+  } catch {
+    return false;
+  }
+}
+
 async function callModel(options: {
   baseUrl: string;
   anthropic: boolean;
@@ -283,6 +373,7 @@ async function callModel(options: {
   modelId: string;
   content: string | any[];
   maxTokens: number;
+  upstreamProxyUrl?: string;
 }): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), COMPRESSOR_TIMEOUT_MS);
@@ -294,9 +385,17 @@ async function callModel(options: {
       ? [{ type: "text", text: options.content }]
       : options.content;
     if (options.anthropic) {
-      headers["x-api-key"] = options.apiKey;
+      if (isOpenRouterBaseUrl(options.baseUrl)) {
+        headers.Authorization = `Bearer ${options.apiKey}`;
+      } else {
+        headers["x-api-key"] = options.apiKey;
+      }
       headers["anthropic-version"] = "2023-06-01";
-      url = `${options.baseUrl}/v1/messages`;
+      url = /\/v1\/messages$/i.test(options.baseUrl)
+        ? options.baseUrl
+        : /\/v1$/i.test(options.baseUrl)
+          ? `${options.baseUrl}/messages`
+          : `${options.baseUrl}/v1/messages`;
       payload = {
         model: options.modelId,
         max_tokens: options.maxTokens,
@@ -304,7 +403,9 @@ async function callModel(options: {
       };
     } else {
       headers.Authorization = `Bearer ${options.apiKey}`;
-      url = `${options.baseUrl}/chat/completions`;
+      url = /\/chat\/completions$/i.test(options.baseUrl)
+        ? options.baseUrl
+        : `${options.baseUrl}/chat/completions`;
       payload = {
         model: options.modelId,
         max_tokens: options.maxTokens,
@@ -313,12 +414,16 @@ async function callModel(options: {
         messages: [{ role: "user", content }],
       };
     }
-    const response = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+    const runFetch = () =>
+      fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    const response = options.upstreamProxyUrl
+      ? await fetchContextStorage.run({ upstreamProxyUrl: options.upstreamProxyUrl }, runFetch)
+      : await runFetch();
     if (!response.ok) return "";
     const data = await response.json();
     return readSummaryText(data);
@@ -329,7 +434,13 @@ async function callModel(options: {
   }
 }
 
-type UpstreamCall = { baseUrl: string; anthropic: boolean; apiKey: string; modelId: string };
+type UpstreamCall = {
+  baseUrl: string;
+  anthropic: boolean;
+  apiKey: string;
+  modelId: string;
+  upstreamProxyUrl?: string;
+};
 
 async function loadUpstream(providerId: string, modelId: string, protocol: string): Promise<UpstreamCall | null> {
   const providerRows = await db.select().from(providers).where(eq(providers.id, providerId)).limit(1);
@@ -347,10 +458,23 @@ async function loadUpstream(providerId: string, modelId: string, protocol: strin
   if (keys.length === 0) return null;
   const apiKey = decryptText(keys[0].keyEncrypted);
   if (!apiKey) return null;
-  return { baseUrl, anthropic, apiKey, modelId };
+  return {
+    baseUrl,
+    anthropic,
+    apiKey,
+    modelId,
+    ...(provider.upstreamProxyUrl ? { upstreamProxyUrl: provider.upstreamProxyUrl } : {}),
+  };
 }
 
-function findLayerVisionTarget(route: any, layerIndex: number): { providerId: string; modelId: string; protocol: string } | null {
+function findLayerVisionTarget(
+  route: any,
+  layerIndex: number,
+  fallbackCurrent?: { providerId: string; modelId: string; protocol: string },
+): { providerId: string; modelId: string; protocol: string } | null {
+  if (isClassicRoutingMode(route)) {
+    return fallbackCurrent?.providerId && fallbackCurrent?.modelId ? fallbackCurrent : null;
+  }
   let targets: any[] = [];
   try {
     const parsed = typeof route?.targets === "string" ? JSON.parse(route.targets) : route?.targets;
@@ -368,7 +492,7 @@ function findLayerVisionTarget(route: any, layerIndex: number): { providerId: st
       protocol: rule.providerProtocol || "openai",
     };
   }
-  return null;
+  return fallbackCurrent?.providerId && fallbackCurrent?.modelId ? fallbackCurrent : null;
 }
 
 async function captionSlotCount(providerId: string, modelId: string): Promise<number> {
@@ -387,10 +511,11 @@ async function describeOlderImages(options: {
   route: any;
   layerIndex: number;
   older: ChatMessage[];
+  fallbackCurrent?: { providerId: string; modelId: string; protocol: string };
 }): Promise<{ captioned: Set<number>; text: string } | undefined> {
   const images = listImageParts(options.older);
   if (images.length === 0) return undefined;
-  const vision = findLayerVisionTarget(options.route, options.layerIndex);
+  const vision = findLayerVisionTarget(options.route, options.layerIndex, options.fallbackCurrent);
   if (!vision) return undefined;
   const slots = await captionSlotCount(vision.providerId, vision.modelId);
   const chosen = selectImagesForCaption(images, Math.min(slots, MAX_OLDER_IMAGE_CAPTIONS));
@@ -403,12 +528,39 @@ async function describeOlderImages(options: {
   if (parts.length === 0) return undefined;
   const first = chosen[0].index;
   const prompt = `${CAPTION_INSTRUCTIONS}\nThe first attached image is image ${first}.`;
-  const content = upstream.anthropic
-    ? [{ type: "text", text: prompt }, ...parts]
-    : [{ type: "text", text: prompt }, ...parts];
+  const content = [{ type: "text", text: prompt }, ...parts];
   const text = await callModel({ ...upstream, content, maxTokens: CAPTION_MAX_TOKENS });
   if (!text) return undefined;
   return { captioned: new Set(chosen.map((image) => image.index)), text };
+}
+
+function shrinkTranscriptToTokenBudget(transcript: string, maxInputTokens: number): string | null {
+  if (maxInputTokens < 500) return null;
+  const currentTokens = estimateInputTokensRough({ messages: [{ role: "user", content: transcript }] });
+  if (currentTokens <= maxInputTokens) return transcript;
+
+  const prefix = `${SUMMARY_INSTRUCTIONS}\n\nTranscript:\n`;
+  const hasPrefix = transcript.startsWith(prefix);
+  const header = hasPrefix ? prefix : "";
+  const body = hasPrefix ? transcript.slice(prefix.length) : transcript;
+  const charsPerToken = Math.max(0.5, body.length / Math.max(1, currentTokens));
+  const headerTokens = header ? estimateInputTokensRough(header) : 0;
+  const markerTokens = estimateInputTokensRough(TRANSCRIPT_TRUNCATION_MARKER);
+  const bodyTokenBudget = maxInputTokens - headerTokens - markerTokens - 64;
+  if (bodyTokenBudget < 200) return null;
+
+  let keepChars = Math.min(body.length, Math.max(200, Math.floor(bodyTokenBudget * charsPerToken * 0.92)));
+  for (let i = 0; i < 8; i++) {
+    const headLen = Math.floor(keepChars * 0.25);
+    const tailLen = Math.max(1, keepChars - headLen);
+    const candidate = `${header}${body.slice(0, headLen)}${TRANSCRIPT_TRUNCATION_MARKER}${body.slice(body.length - tailLen)}`;
+    const tokens = estimateInputTokensRough({ messages: [{ role: "user", content: candidate }] });
+    if (tokens <= maxInputTokens) return candidate;
+    keepChars = Math.max(200, Math.floor(keepChars * (maxInputTokens / Math.max(1, tokens)) * 0.9));
+  }
+  const headLen = Math.floor(keepChars * 0.25);
+  const tailLen = Math.max(1, keepChars - headLen);
+  return `${header}${body.slice(0, headLen)}${TRANSCRIPT_TRUNCATION_MARKER}${body.slice(body.length - tailLen)}`;
 }
 
 export type CompressResult =
@@ -424,54 +576,119 @@ export async function compressGatewayContext(options: {
   currentModelId: string;
   currentProtocol: string;
   currentContextLimit: number;
+  fillRatio?: number;
 }): Promise<CompressResult> {
-  const plan = planContextCompression(options.body);
+  const fillRatio = options.fillRatio ?? COMPRESS_FILL_RATIO;
+  let plan = planContextCompression(options.body);
+  if (!plan) {
+    plan = planToolExchangeCompression(options.body);
+  } else if (options.currentContextLimit > 0) {
+    const keptUsage = await estimateMultimodalInputUsage({ body: { messages: plan.kept } });
+    if (reachesCompressFill(keptUsage.totalTokens, options.currentContextLimit, fillRatio)) {
+      const finer = planToolExchangeCompression(options.body);
+      if (finer && finer.older.length > plan.older.length) {
+        plan = finer;
+      }
+    }
+  }
   if (!plan) return { ok: false, reason: "nothing_to_summarize" };
+
+  const fallbackCurrentVision =
+    options.currentProviderId && options.currentModelId
+      ? {
+          providerId: options.currentProviderId,
+          modelId: options.currentModelId,
+          protocol: options.currentProtocol || "openai",
+        }
+      : undefined;
 
   const imageNote = await describeOlderImages({
     route: options.route,
     layerIndex: options.layerIndex,
     older: plan.older,
+    fallbackCurrent: fallbackCurrentVision,
   });
   const transcript = buildCompressorTranscript(plan.older, imageNote);
-  const compressorBody = { messages: [{ role: "user", content: transcript }] };
-  const usage = await estimateMultimodalInputUsage({ body: compressorBody });
-
-  const longTarget = await findLongContextTarget({
-    route: options.route,
-    startIndex: options.layerIndex,
-    incomingProtocol: options.incomingProtocol,
-    estimatedTokens: usage.totalTokens,
-    exclude: new Set(),
+  const usage = await estimateMultimodalInputUsage({
+    body: { messages: [{ role: "user", content: transcript }] },
   });
 
-  let providerId = longTarget?.providerId || "";
-  let modelId = longTarget?.modelId || "";
-  let protocol = longTarget?.providerProtocol || "openai";
-  if (!longTarget) {
-    const currentFits = options.currentContextLimit <= 0 || fitsContextBudget({
-      inputTokens: usage.totalTokens,
-      requestedOutputTokens: SUMMARY_MAX_TOKENS,
-      safetyMargin: 50,
-      budget: { limit: options.currentContextLimit, kind: "total_context", source: "contextWindowTokens" },
+  type CompressorCandidate = {
+    providerId: string;
+    modelId: string;
+    protocol: string;
+    contextLimit: number;
+  };
+  const candidates: CompressorCandidate[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (candidate: CompressorCandidate) => {
+    if (!candidate.providerId || !candidate.modelId) return;
+    const key = `${candidate.providerId}::${candidate.modelId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push(candidate);
+  };
+
+  if (!isClassicRoutingMode(options.route)) {
+    const longTarget = await findLongContextTarget({
+      route: options.route,
+      startIndex: options.layerIndex,
+      incomingProtocol: options.incomingProtocol,
+      estimatedTokens: usage.totalTokens,
+      exclude: new Set(),
     });
-    if (!currentFits || !options.currentProviderId || !options.currentModelId) {
-      return { ok: false, reason: "no_compressor" };
+    if (longTarget) {
+      pushCandidate({
+        providerId: longTarget.providerId,
+        modelId: longTarget.modelId,
+        protocol: longTarget.providerProtocol || "openai",
+        contextLimit: longTarget.contextLimit,
+      });
     }
-    providerId = options.currentProviderId;
-    modelId = options.currentModelId;
-    protocol = options.currentProtocol || "openai";
   }
 
-  const upstream = await loadUpstream(providerId, modelId, protocol);
-  if (!upstream) return { ok: false, reason: "no_compressor" };
+  pushCandidate({
+    providerId: options.currentProviderId,
+    modelId: options.currentModelId,
+    protocol: options.currentProtocol || "openai",
+    contextLimit: options.currentContextLimit,
+  });
 
-  const summary = await callModel({ ...upstream, content: transcript, maxTokens: SUMMARY_MAX_TOKENS });
-  if (!summary) return { ok: false, reason: "empty_summary" };
-  return {
-    ok: true,
-    body: applyContextSummary(options.body, summary, plan),
-    olderTurns: plan.olderTurns,
-    compressorModelId: modelId,
-  };
+  if (candidates.length === 0) {
+    return { ok: false, reason: "no_compressor" };
+  }
+
+  let attempted = false;
+  for (const candidate of candidates) {
+    let promptText = transcript;
+    if (
+      candidate.contextLimit > 0
+      && !fitsContextBudget({
+        inputTokens: usage.totalTokens,
+        requestedOutputTokens: SUMMARY_MAX_TOKENS,
+        safetyMargin: 50,
+        budget: { limit: candidate.contextLimit, kind: "total_context", source: "contextWindowTokens" },
+      })
+    ) {
+      const shrunk = shrinkTranscriptToTokenBudget(transcript, candidate.contextLimit - SUMMARY_MAX_TOKENS - 50);
+      if (!shrunk) continue;
+      promptText = shrunk;
+    }
+
+    const upstream = await loadUpstream(candidate.providerId, candidate.modelId, candidate.protocol);
+    if (!upstream) continue;
+    attempted = true;
+
+    const summary = await callModel({ ...upstream, content: promptText, maxTokens: SUMMARY_MAX_TOKENS });
+    if (summary) {
+      return {
+        ok: true,
+        body: applyContextSummary(options.body, summary, plan),
+        olderTurns: plan.olderTurns,
+        compressorModelId: candidate.modelId,
+      };
+    }
+  }
+
+  return { ok: false, reason: attempted ? "empty_summary" : "no_compressor" };
 }

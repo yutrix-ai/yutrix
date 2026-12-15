@@ -15,6 +15,7 @@ import {
   seedDefaultApiKeyConcurrency,
   seedModelDiscoverySettings,
   seedLoopGuardSettings,
+  seedContextCompressSettings,
   seedBuiltinPromptPolicies,
   syncManualModels,
   ensureDefaultGroup,
@@ -38,6 +39,7 @@ import {
   ensureExclusiveUserGroupMembership,
 } from "../startup/migrations";
 import { refreshLoopGuardConfigCache } from "./loopGuard";
+import { refreshContextCompressConfigCache } from "./contextCompressionConfig";
 import { refreshRoutingWeightSnapshot } from "./distillation/routingWeightsBridge";
 
 let setupPendingState = false;
@@ -360,6 +362,8 @@ export async function completeSetup(params: CompleteSetupParams): Promise<{
   await seedModelDiscoverySettings();
   await seedLoopGuardSettings();
   await refreshLoopGuardConfigCache();
+  await seedContextCompressSettings();
+  await refreshContextCompressConfigCache();
   await refreshRoutingWeightSnapshot();
   await seedBuiltinPromptPolicies();
   await syncManualModels();

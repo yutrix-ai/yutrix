@@ -161,8 +161,9 @@ export const refreshModels = async (request: FastifyRequest, reply: FastifyReply
 
         if (provider.upstreamProxyUrl) {
           const undici = await import("undici");
+          const { getCachedProxyAgent } = await import("../utils/proxyAgent");
           doFetch = undici.fetch as any;
-          fetchOptions.dispatcher = new undici.ProxyAgent(provider.upstreamProxyUrl);
+          fetchOptions.dispatcher = await getCachedProxyAgent(provider.upstreamProxyUrl);
         }
 
         const response = await doFetch(`${sanitizedBaseUrl}/models`, fetchOptions);

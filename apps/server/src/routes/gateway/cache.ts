@@ -5,7 +5,7 @@ import { responseCache, apiKeys, systemSettings } from "../../db/schema";
 import { eq, and } from "drizzle-orm";
 import { logAction } from "../../utils/actionLogger";
 import { logEmitter } from "../../utils/events";
-import { detectAIClient, normalizeChatLogTurn } from "../../utils/chatTurns";
+import { detectAIClient, normalizeChatLogTurnFromParsed } from "../../utils/chatTurns";
 import { insertRequestLog } from "../../services/requestLogService";
 import type { AuthContext, RoutingContext, AttemptState, BaseActionLog } from "./types";
 import { isAuditExemptUser } from "./logging";
@@ -43,7 +43,7 @@ export async function checkAndServeCachedResponse(
     if (shouldSkipResponseCacheServe(body)) {
       return false;
     }
-    const normalized = normalizeChatLogTurn(JSON.stringify(body), null);
+    const normalized = normalizeChatLogTurnFromParsed(body, null);
     if (normalized.inputText) {
       const cacheInputHash = crypto.createHash("md5").update(normalized.inputText).digest("hex");
       const cacheHit = await db.select().from(responseCache).where(eq(responseCache.inputHash, cacheInputHash)).limit(1);
@@ -98,7 +98,8 @@ export async function checkAndServeCachedResponse(
                 clientName: apiKeyRecord.name || "API Client",
                 detectedClient: detectedClientVal,
                 model: cached.model || currentAttempt.modelId,
-                inputText: JSON.stringify(body),
+                inputText: typeof body === "string" ? body : null,
+                parsedInput: typeof body === "string" ? undefined : body,
                 outputText: cached.responseText,
                 inputTokens: 0,
                 outputTokens: 0,

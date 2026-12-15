@@ -9,6 +9,8 @@ export type ChatLogPayload = {
   detectedClient?: string | null;
   model?: string | null;
   inputText?: string | null;
+  /** Optional already-parsed request object to avoid JSON.stringify/parse round-trips. */
+  parsedInput?: any;
   outputText?: string | null;
   inputTokens?: number;
   outputTokens?: number;

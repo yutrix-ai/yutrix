@@ -90,12 +90,34 @@ describe("Long-context degrade chain (gateway integration)", () => {
     ],
   });
 
-  const send = () =>
+  // 2 turns (3 messages) so there is no older turn/exchange to summarize, ~10.7K tokens total.
+  const uncompressibleImagePayload = () => ({
+    model: "vis-1",
+    stream: false,
+    messages: [
+      { role: "user", content: "context " + "x".repeat(20000) },
+      { role: "assistant", content: "noted" },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "describe" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,mock" } },
+        ],
+      },
+    ],
+  });
+
+  const isCompressRequest = (reqBody: any) =>
+    JSON.stringify(reqBody?.messages?.[0]?.content ?? "").includes(
+      "You are compacting the earlier part of a conversation",
+    );
+
+  const send = (payload = uncompressibleImagePayload()) =>
     fastify.inject({
       method: "POST",
       url: "/v1/chat/completions",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      payload: imagePayload(),
+      payload,
     });
 
   const hasImage = (reqBody: any) => JSON.stringify(reqBody.messages || []).includes("image_url");
@@ -275,19 +297,21 @@ describe("Long-context degrade chain (gateway integration)", () => {
     expect(requests.map((r) => r.model)).toEqual(["lc-a", "lc-b"]);
   });
 
-  it("once the chain is exhausted, the image request lands on a vision model with clipped history", async () => {
+  it("when compression fails and the chain is exhausted, the image request lands on a vision model with clipped history", async () => {
     await setWindow("vis-1", 8000);
     const requests: any[] = [];
     vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
       const reqBody = JSON.parse(String(init?.body || "{}"));
       requests.push(reqBody);
+      if (isCompressRequest(reqBody)) return fail("compressor unavailable");
       return reqBody.model === "vis-1" ? ok("vis-1") : fail("bad request");
     });
 
-    const response = await send();
+    const response = await send(imagePayload());
     expect(response.statusCode).toBe(200);
-    expect(requests.map((r) => r.model)).toEqual(["lc-a", "lc-b", "vis-1"]);
-    const last = requests[requests.length - 1];
+    const nonCompress = requests.filter((r) => !isCompressRequest(r));
+    expect(nonCompress.map((r) => r.model)).toEqual(["lc-a", "lc-b", "vis-1"]);
+    const last = nonCompress[nonCompress.length - 1];
     expect(hasImage(last)).toBe(true);
     expect(last.messages.length).toBeLessThan(imagePayload().messages.length);
   });

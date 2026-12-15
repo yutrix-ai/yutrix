@@ -27,9 +27,11 @@ import {
   ensureDefaultGroup,
   seedModelDiscoverySettings,
   seedLoopGuardSettings,
+  seedContextCompressSettings,
 } from "./startup/seed";
 import { refreshRoutingWeightSnapshot } from "./services/distillation/routingWeightsBridge";
 import { refreshLoopGuardConfigCache } from "./services/loopGuard";
+import { refreshContextCompressConfigCache } from "./services/contextCompressionConfig";
 
 export { isMigrationCompleted };
 
@@ -191,6 +193,8 @@ export async function bootstrap() {
     await seedModelDiscoverySettings();
     await seedLoopGuardSettings();
     await refreshLoopGuardConfigCache();
+    await seedContextCompressSettings();
+    await refreshContextCompressConfigCache();
     await refreshRoutingWeightSnapshot();
     await seedBuiltinPromptPolicies();
     await syncManualModels();
@@ -341,6 +345,8 @@ export async function bootstrap() {
   await seedModelDiscoverySettings();
   await seedLoopGuardSettings();
   await refreshLoopGuardConfigCache();
+  await seedContextCompressSettings();
+  await refreshContextCompressConfigCache();
   await refreshRoutingWeightSnapshot();
   await seedBuiltinPromptPolicies();
   await syncManualModels();

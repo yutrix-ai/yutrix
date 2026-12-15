@@ -13,6 +13,12 @@ import { requireAdmin, requireAuth } from "../middleware/auth";
 import { createRateLimiter } from "../utils/rateLimit";
 import { scheduleDingTalkJobs, triggerDingTalkPush } from "../services/dingtalk";
 import { refreshLoopGuardConfigCache, LOOP_GUARD_SETTING_STRING_DEFAULTS } from "../services/loopGuard";
+import {
+  CONTEXT_COMPRESS_SETTING_KEYS,
+  CONTEXT_COMPRESS_SETTING_STRING_DEFAULTS,
+  refreshContextCompressConfigCache,
+  resolveContextCompressConfig,
+} from "../services/contextCompressionConfig";
 import { Pool } from "pg";
 import { getDbDriver, client } from "../db";
 import { loadDbConfig } from "../db/config";
@@ -239,6 +245,9 @@ export default async function (fastify: FastifyInstance) {
       for (const [key, value] of Object.entries(LOOP_GUARD_SETTING_STRING_DEFAULTS)) {
         if (!present.has(key)) payload.push({ key, value });
       }
+      for (const [key, value] of Object.entries(CONTEXT_COMPRESS_SETTING_STRING_DEFAULTS)) {
+        if (!present.has(key)) payload.push({ key, value });
+      }
       return payload;
     },
   );
@@ -262,6 +271,8 @@ export default async function (fastify: FastifyInstance) {
             if (domains.length > 0) val = formatMainDomains(domains);
             else if (!raw) val = "";
             else val = item.value;
+          } else if (item.key === CONTEXT_COMPRESS_SETTING_KEYS.fillPercent) {
+            val = String(resolveContextCompressConfig({ [item.key]: item.value }).fillPercent);
           }
 
           const existing = await db
@@ -288,6 +299,7 @@ export default async function (fastify: FastifyInstance) {
       // Re-initialize cron jobs after settings change
       await scheduleDingTalkJobs();
       await refreshLoopGuardConfigCache();
+      await refreshContextCompressConfigCache();
 
       return { success: true };
     },

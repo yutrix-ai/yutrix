@@ -2,7 +2,7 @@ import { db } from "../db";
 import { chatLogs } from "../db/schema";
 import { logEmitter } from "../utils/events";
 import crypto from "crypto";
-import { normalizeChatLogTurn } from "../utils/chatTurns";
+import { normalizeChatLogTurn, normalizeChatLogTurnFromParsed } from "../utils/chatTurns";
 import { ChatLogPayload } from "./chatLogTypes";
 import { getSessionTurnStats, resolveSessionMatch } from "./chatLogQuery";
 import { triggerSessionTitleSummarization } from "./chatLogSummarizer";
@@ -12,11 +12,14 @@ export { ChatLogPayload };
 
 async function processChatLogInsert(payload: ChatLogPayload) {
   if (payload.noSummary) {
+    payload.parsedInput = undefined;
     return;
   }
 
   try {
-    const normalizedTurn = normalizeChatLogTurn(payload.inputText, payload.outputText);
+    const normalizedTurn = payload.parsedInput !== undefined
+      ? normalizeChatLogTurnFromParsed(payload.parsedInput, payload.outputText, payload.inputText)
+      : normalizeChatLogTurn(payload.inputText, payload.outputText);
     let finalInputText = normalizedTurn.inputText || payload.inputText;
     let finalServerSessionId = payload.serverSessionId || payload.requestId || payload.id || crypto.randomUUID();
     let finalTurnId = payload.turnId || 0;
@@ -43,6 +46,9 @@ async function processChatLogInsert(payload: ChatLogPayload) {
         finalTurnId = stats.maxTurnId + 1;
       }
     }
+
+    // Release reference to the full multi-turn body before DB insert / async summarizer timers.
+    payload.parsedInput = undefined;
 
     const id = payload.id || crypto.randomUUID();
     const createdAt = new Date();
@@ -126,6 +132,8 @@ async function processChatLogInsert(payload: ChatLogPayload) {
     }
   } catch (error) {
     console.error("[ChatLogService] Failed to insert chat log asynchronously. Error:", error);
+  } finally {
+    payload.parsedInput = undefined;
   }
 }
 

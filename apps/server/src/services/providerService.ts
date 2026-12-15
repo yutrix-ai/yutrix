@@ -101,8 +101,9 @@ export async function runSingleTest({
   };
 
   if (upstreamProxyUrl) {
-    const { request, ProxyAgent } = await import("undici");
-    const dispatcher = new ProxyAgent(upstreamProxyUrl);
+    const { request } = await import("undici");
+    const { getCachedProxyAgent } = await import("../utils/proxyAgent");
+    const dispatcher = await getCachedProxyAgent(upstreamProxyUrl);
     doFetch = async (url: string, options: any) => {
       const res = await request(url, {
         dispatcher,

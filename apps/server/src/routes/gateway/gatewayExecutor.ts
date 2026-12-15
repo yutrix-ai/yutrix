@@ -52,7 +52,8 @@ import { checkAndServeCachedResponse } from "./cache";
 import { enforceInputTokenLimit, applyForcedInputTokenLimit } from "./inputTokenLimitGuard";
 import { overflowHopTaskOrder } from "./overflowContextHop";
 import { findLongContextTarget, isContextOverflowResponse, modelKey, LONG_CONTEXT_TASK_TYPE } from "./longContextChain";
-import { compressGatewayContext, readLayerOverflowAction, reachesCompressFill } from "./contextCompression";
+import { compressGatewayContext, reachesCompressFill } from "./contextCompression";
+import { peekContextCompressConfig } from "../../services/contextCompressionConfig";
 import { isClassicRoutingMode } from "../../services/opcAgentRouting";
 import { estimateMultimodalInputUsage, inspectOutboundCapabilities } from "./inputTokenLimit";
 import { resolveStrategyRoutingDecision, parseStrategyRoutingRules, validateOneStrategyRule, computeRoutingRequirements, shouldAttemptLongContextOverride, meetsLongContextSizeGate, LONG_CONTEXT_SIZE_GATE_TOKENS, resolveRouteRoutingMode, capacityTaskTypeForMode, strategyRoutingEnabledForLayer, shouldBypassCapabilityRouting } from "../../services/strategyRouting";
@@ -189,6 +190,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
   const processQueue = await getGlobalQueue();
   const userQueue = getApiKeyQueue(authCtx.apiKeyRecord.id, authCtx.apiKeyRecord.concurrencyLimit);
   let inputTokenLimitChecked = false;
+  let bodyWasTruncatedForInputLimit = false;
+  let lastCacheCheckKey: { body: any; policyId: string | null; isAnthropicUpstream: boolean } | null = null;
   let strategyRoutingChecked = false;
   let strategyDecisionApplied = false;
   let longContextOverrideApplied = false;
@@ -266,6 +269,9 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
     strategyDecisionApplied = false;
     body = snapshotUncutInboundBody(frozenInboundBody);
     ctx.body = body;
+    bodyWasTruncatedForInputLimit = false;
+    ctx.contextCompressed = false;
+    lastCacheCheckKey = null;
     return true;
   };
   let anthropicState: any = null;
@@ -770,6 +776,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               }
               if (tokenLimitResult.truncatedBody) {
                 body = tokenLimitResult.truncatedBody;
+                bodyWasTruncatedForInputLimit = true;
               }
             }
 
@@ -807,7 +814,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   const clientSessionIdVal = extractClientSessionId(request, body) || undefined;
                   previousModelId =
                     (await getStickyModelForContinuation(body, authCtx.userId, clientSessionIdVal)) ||
-                    (frozenInboundBody && frozenInboundBody !== body
+                    (bodyWasTruncatedForInputLimit && frozenInboundBody
                       ? await getStickyModelForContinuation(frozenInboundBody, authCtx.userId, clientSessionIdVal)
                       : null);
                 }
@@ -957,20 +964,23 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             const contextBudget = resolveModelContextWindow(activeModelConfig);
             const routeRoutingMode = resolveRouteRoutingMode(route);
             const capacityTaskType = capacityTaskTypeForMode(routeRoutingMode);
-            if (
-              !longContextOverrideApplied &&
-              strategyRoutingEnabledForLayer(route, currentAttempt.targetIndex || 0) &&
-              currentAttempt.strategyTaskType !== capacityTaskType
-              && (
-                contextBudget.limit > 0
-                || meetsLongContextSizeGate(ctx.routingRequirements?.estimatedTotalTokens ?? 0)
-              )
-            ) {
-              const routingTokens = await estimateMultimodalInputUsage({ body });
-              let estimatedTextTokens = routingTokens.textTokens;
-              let estimatedImageTokens = routingTokens.imageTokens;
-              let estimatedTotalTokens = routingTokens.totalTokens;
-              let imageCount = routingTokens.imageCount;
+            const strategyEnabledForAttempt = strategyRoutingEnabledForLayer(route, currentAttempt.targetIndex || 0);
+            const { fillPercent: compressFillPercent, fillRatio: compressFillRatio } = peekContextCompressConfig();
+            let clippedThisAttempt = false;
+            const needsBudgetCheck =
+              contextBudget.limit > 0
+              || (
+                !longContextOverrideApplied
+                && strategyEnabledForAttempt
+                && currentAttempt.strategyTaskType !== capacityTaskType
+                && meetsLongContextSizeGate(ctx.routingRequirements?.estimatedTotalTokens ?? 0)
+              );
+            if (needsBudgetCheck) {
+              const reqEst = ctx.routingRequirements;
+              const estimatedImageTokens = reqEst?.estimatedImageTokens ?? 0;
+              let estimatedTotalTokens = reqEst?.estimatedTotalTokens ?? 0;
+              const imageCount = reqEst?.imageCount ?? 0;
+              let policyTextTokens = 0;
 
               const policyCtx = {
                 userId: authCtx.userId,
@@ -989,13 +999,13 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               );
               if (plan.shouldInject && plan.policy?.content) {
                 const policyTokens = await estimateMultimodalInputUsage({ body: plan.policy.content });
-                estimatedTextTokens += policyTokens.totalTokens;
-                estimatedTotalTokens += policyTokens.totalTokens;
+                policyTextTokens = policyTokens.totalTokens;
+                estimatedTotalTokens += policyTextTokens;
               }
 
               const safetyMargin = 50; // Add 50 tokens safety margin for formatting overhead
-              
-              const isContextExhausted = contextBudget.limit > 0 && !fitsContextBudget({
+
+              let isContextExhausted = contextBudget.limit > 0 && !fitsContextBudget({
                 inputTokens: estimatedTotalTokens,
                 requestedOutputTokens: 0,
                 safetyMargin,
@@ -1003,7 +1013,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               });
               const hopOrder = overflowHopTaskOrder(
                 estimatedImageTokens > 0
-                || routingTokens.imageCount > 0
+                || imageCount > 0
                 || !!ctx.routingRequirements?.requiredCapabilities.vision,
               );
               const hasImages = hopOrder.includes("vision")
@@ -1013,12 +1023,12 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 estimatedTotalTokens,
                 hasImages,
               });
-              const overflowAction = readLayerOverflowAction(route, currentAttempt.targetIndex || 0);
 
+              let compressedThisAttempt = false;
               if (
-                overflowAction === "compress"
-                && reachesCompressFill(estimatedTotalTokens, contextBudget.limit)
+                contextBudget.limit > 0
                 && !ctx.contextCompressed
+                && reachesCompressFill(estimatedTotalTokens, contextBudget.limit, compressFillRatio)
               ) {
                 const compressed = await compressGatewayContext({
                   route,
@@ -1029,10 +1039,30 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   currentModelId: currentAttempt.modelId,
                   currentProtocol: currentAttempt.providerProtocol,
                   currentContextLimit: contextBudget.limit,
+                  fillRatio: compressFillRatio,
                 });
                 if (compressed.ok) {
                   body = compressed.body;
+                  ctx.body = body;
                   ctx.contextCompressed = true;
+                  compressedThisAttempt = true;
+                  const after = await estimateMultimodalInputUsage({ body });
+                  const afterTotalTokens = after.totalTokens + policyTextTokens;
+                  if (ctx.routingRequirements) {
+                    const afterHasImage = after.imageCount > 0;
+                    ctx.routingRequirements = {
+                      ...ctx.routingRequirements,
+                      requiredCapabilities: {
+                        ...ctx.routingRequirements.requiredCapabilities,
+                        vision: afterHasImage,
+                      },
+                      outboundPayloadHasImage: afterHasImage,
+                      imageCount: after.imageCount,
+                      estimatedTextTokens: after.textTokens,
+                      estimatedImageTokens: after.imageTokens,
+                      estimatedTotalTokens: after.totalTokens,
+                    };
+                  }
                   logAction({
                     ...baseActionLog,
                     level: "WARN",
@@ -1040,12 +1070,14 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                     modelId: currentAttempt.modelId,
                     compressorModelId: compressed.compressorModelId,
                     estimatedTokens: estimatedTotalTokens,
+                    afterTokens: afterTotalTokens,
                     modelLimit: contextBudget.limit,
+                    fillPercent: compressFillPercent,
                     olderTurns: compressed.olderTurns,
+                    reason: "fill_threshold",
                   });
-                  const after = await estimateMultimodalInputUsage({ body });
                   if (!fitsContextBudget({
-                    inputTokens: after.totalTokens,
+                    inputTokens: afterTotalTokens,
                     requestedOutputTokens: 0,
                     safetyMargin,
                     budget: contextBudget,
@@ -1062,8 +1094,11 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                       limitSource: "model_window_after_compress",
                       limitSourceLabel: currentAttempt.modelId,
                     });
+                    ctx.body = body;
+                    isContextExhausted = false;
+                    clippedThisAttempt = true;
                   }
-                } else if (isContextExhausted && contextBudget.limit > 0) {
+                } else if (isContextExhausted || compressed.reason !== "nothing_to_summarize") {
                   logAction({
                     ...baseActionLog,
                     level: "WARN",
@@ -1072,33 +1107,18 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                     reason: compressed.reason,
                     estimatedTokens: estimatedTotalTokens,
                     modelLimit: contextBudget.limit,
-                  });
-                  body = await applyForcedInputTokenLimit({
-                    ctx,
-                    modifiedBody: body,
-                    provider,
-                    currentAttempt,
-                    activeModelConfig,
-                    baseActionLog,
-                    logAction,
-                    maxInputTokens: contextBudget.limit,
-                    limitSource: "model_window",
-                    limitSourceLabel: currentAttempt.modelId,
-                  });
-                } else if (compressed.reason !== "nothing_to_summarize") {
-                  logAction({
-                    ...baseActionLog,
-                    level: "WARN",
-                    code: "request.context_compress_failed",
-                    modelId: currentAttempt.modelId,
-                    reason: compressed.reason,
-                    estimatedTokens: estimatedTotalTokens,
-                    modelLimit: contextBudget.limit,
+                    fillPercent: compressFillPercent,
                   });
                 }
               }
 
-              if (overflowAction !== "compress" && hasImages && isContextExhausted) {
+              const canHopStrategy =
+                !compressedThisAttempt
+                && strategyEnabledForAttempt
+                && !longContextOverrideApplied
+                && currentAttempt.strategyTaskType !== capacityTaskType;
+
+              if (canHopStrategy && hasImages && isContextExhausted) {
                   const longContextTarget = await findLongContextTarget({
                     route,
                     startIndex: currentAttempt.targetIndex || 0,
@@ -1260,12 +1280,15 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                       limitSource: "model_window",
                       limitSourceLabel: currentAttempt.modelId,
                     });
+                    ctx.body = body;
+                    isContextExhausted = false;
+                    clippedThisAttempt = true;
                   }
               }
 
               // Non-vision: model-window overflow or post-clip 256Ki size gate → long_context.
               if (
-                overflowAction !== "compress" &&
+                canHopStrategy &&
                 !hasImages &&
                 !longContextOverrideApplied &&
                 hopOrder.includes("long_context")
@@ -1340,10 +1363,45 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                       }
                     }
                   }
+                  if (!longContextOverrideApplied && isContextExhausted && contextBudget.limit > 0) {
+                    body = await applyForcedInputTokenLimit({
+                      ctx,
+                      modifiedBody: body,
+                      provider,
+                      currentAttempt,
+                      activeModelConfig,
+                      baseActionLog,
+                      logAction,
+                      maxInputTokens: contextBudget.limit,
+                      limitSource: "model_window",
+                      limitSourceLabel: currentAttempt.modelId,
+                    });
+                    ctx.body = body;
+                    isContextExhausted = false;
+                    clippedThisAttempt = true;
+                  }
+              }
+
+              if (!compressedThisAttempt && isContextExhausted && contextBudget.limit > 0) {
+                body = await applyForcedInputTokenLimit({
+                  ctx,
+                  modifiedBody: body,
+                  provider,
+                  currentAttempt,
+                  activeModelConfig,
+                  baseActionLog,
+                  logAction,
+                  maxInputTokens: contextBudget.limit,
+                  limitSource: "model_window",
+                  limitSourceLabel: currentAttempt.modelId,
+                });
+                ctx.body = body;
+                isContextExhausted = false;
+                clippedThisAttempt = true;
               }
             }
 
-            if (ctx.overflowHopApplied && contextBudget.limit > 0) {
+            if (!clippedThisAttempt && ctx.overflowHopApplied && contextBudget.limit > 0) {
               const hoppedUsage = await estimateMultimodalInputUsage({ body });
               const hoppedFits = fitsContextBudget({
                 inputTokens: hoppedUsage.totalTokens,
@@ -1671,17 +1729,32 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             }
 
             // --- 10.3 Cache Check ---
-            const cacheHit = await checkAndServeCachedResponse(
-              request,
-              reply,
-              modifiedBody,
-              authCtx,
-              { incomingProtocol, reqPath, endpoint, route, subdomainRecord },
-              currentAttempt,
-              baseActionLog,
-              startTime,
-              activeModelConfig?.alias,
-            );
+            const cacheCheckKey = {
+              body,
+              policyId: currentAttempt.promptPolicyId || null,
+              isAnthropicUpstream,
+            };
+            const alreadyCheckedCache =
+              lastCacheCheckKey !== null
+              && lastCacheCheckKey.body === cacheCheckKey.body
+              && lastCacheCheckKey.policyId === cacheCheckKey.policyId
+              && lastCacheCheckKey.isAnthropicUpstream === cacheCheckKey.isAnthropicUpstream;
+            const cacheHit = alreadyCheckedCache
+              ? false
+              : await checkAndServeCachedResponse(
+                  request,
+                  reply,
+                  modifiedBody,
+                  authCtx,
+                  { incomingProtocol, reqPath, endpoint, route, subdomainRecord },
+                  currentAttempt,
+                  baseActionLog,
+                  startTime,
+                  activeModelConfig?.alias,
+                );
+            if (!alreadyCheckedCache) {
+              lastCacheCheckKey = cacheCheckKey;
+            }
             if (cacheHit) {
               responseData = { status: 200, data: { cached: true }, isStream: false };
               cacheServed = true;
@@ -2323,10 +2396,10 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             }
             
             if (
-              readLayerOverflowAction(route, currentAttempt.targetIndex || 0) === "compress"
-              && !ctx.contextCompressed
+              !ctx.contextCompressed
               && isContextOverflowResponse(responseData)
             ) {
+              const currentLimit = resolveModelContextWindow(activeModelConfig).limit;
               const compressed = await compressGatewayContext({
                 route,
                 body,
@@ -2335,17 +2408,24 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 currentProviderId: currentAttempt.providerId,
                 currentModelId: currentAttempt.modelId,
                 currentProtocol: currentAttempt.providerProtocol,
-                currentContextLimit: resolveModelContextWindow(activeModelConfig).limit,
+                currentContextLimit: currentLimit,
+                fillRatio: compressFillRatio,
               });
               if (compressed.ok) {
                 body = compressed.body;
+                ctx.body = body;
                 ctx.contextCompressed = true;
+                const after = await estimateMultimodalInputUsage({ body });
                 logAction({
                   ...baseActionLog,
                   level: "WARN",
                   code: "request.context_compressed",
                   modelId: currentAttempt.modelId,
                   compressorModelId: compressed.compressorModelId,
+                  estimatedTokens: ctx.routingRequirements?.estimatedTotalTokens ?? 0,
+                  afterTokens: after.totalTokens,
+                  modelLimit: currentLimit,
+                  fillPercent: compressFillPercent,
                   reason: "upstream_context_overflow",
                   olderTurns: compressed.olderTurns,
                 });
@@ -2360,12 +2440,14 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 code: "request.context_compress_failed",
                 modelId: currentAttempt.modelId,
                 reason: compressed.reason,
+                estimatedTokens: ctx.routingRequirements?.estimatedTotalTokens ?? 0,
+                modelLimit: currentLimit,
+                fillPercent: compressFillPercent,
               });
             }
 
             if (
-              readLayerOverflowAction(route, currentAttempt.targetIndex || 0) !== "compress"
-              && currentAttempt.strategyTaskType !== LONG_CONTEXT_TASK_TYPE
+              currentAttempt.strategyTaskType !== LONG_CONTEXT_TASK_TYPE
               && !isClassicRoutingMode(route)
               && isContextOverflowResponse(responseData)
             ) {

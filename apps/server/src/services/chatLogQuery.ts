@@ -4,6 +4,7 @@ import { eq, and, desc, gte, sql } from "drizzle-orm";
 import {
   fingerprintLogInput,
   normalizeChatLogTurn,
+  normalizeChatLogTurnFromParsed,
   NormalizedTurnPayload,
   looksLikeContinuationRequest,
   tryParseJson,
@@ -291,9 +292,8 @@ async function findSessionByRecentActivity(
 }
 
 async function findSessionByContextOverlap(payload: ChatLogPayload, inputText: string | null | undefined) {
-  if (!inputText) return null;
-
-  const parsedInput = tryParseJson(inputText);
+  const parsedInput = payload.parsedInput !== undefined ? payload.parsedInput : tryParseJson(inputText);
+  if (parsedInput === null && !inputText) return null;
   const messages = getMessagesFromParsedRequest(parsedInput);
 
   const signatureTexts: string[] = [];
@@ -413,9 +413,8 @@ async function findSessionByContextOverlap(payload: ChatLogPayload, inputText: s
  */
 async function findSessionByBackgroundHeuristics(payload: ChatLogPayload, inputText: string | null | undefined) {
   if (payload.clientSessionId) return null;
-  if (!inputText) return null;
-
-  const parsedInput = tryParseJson(inputText);
+  const parsedInput = payload.parsedInput !== undefined ? payload.parsedInput : tryParseJson(inputText);
+  if (parsedInput === null && !inputText) return null;
   const messages = getMessagesFromParsedRequest(parsedInput);
 
   const userOrAssistantMessages = messages.filter((m: any) => m?.role !== "system");
@@ -425,7 +424,7 @@ async function findSessionByBackgroundHeuristics(payload: ChatLogPayload, inputT
   if (messages.length === 1) {
     text = extractTextFromContent(messages[0]?.content);
   } else if (parsedInput === null) {
-    text = inputText;
+    text = inputText || null;
   } else {
     text = extractTextFromContent(parsedInput);
   }
@@ -555,16 +554,19 @@ export async function getStickyModelForContinuation(
   userId: string,
   clientSessionId: string | undefined,
 ): Promise<string | null> {
-  const rawInputText = JSON.stringify(body);
-  const normalizedTurn = normalizeChatLogTurn(rawInputText, null);
-  const finalInputText = normalizedTurn.inputText || rawInputText;
+  const isStringBody = typeof body === "string";
+  const normalizedTurn = isStringBody
+    ? normalizeChatLogTurn(body, null)
+    : normalizeChatLogTurnFromParsed(body, null);
+  const finalInputText = normalizedTurn.inputText || (isStringBody ? body : null);
 
   const payload: ChatLogPayload = {
     userId,
     serverSessionId: undefined,
     clientSessionId,
     clientName: undefined,
-    inputText: rawInputText,
+    inputText: isStringBody ? body : null,
+    parsedInput: isStringBody ? undefined : body,
   };
 
   const match = await resolveSessionMatch(payload, normalizedTurn, finalInputText);
@@ -585,16 +587,19 @@ export async function getStickyTurnForContinuation(
   userId: string,
   clientSessionId: string | undefined,
 ): Promise<{ model: string; inputText: string } | null> {
-  const rawInputText = JSON.stringify(body);
-  const normalizedTurn = normalizeChatLogTurn(rawInputText, null);
-  const finalInputText = normalizedTurn.inputText || rawInputText;
+  const isStringBody = typeof body === "string";
+  const normalizedTurn = isStringBody
+    ? normalizeChatLogTurn(body, null)
+    : normalizeChatLogTurnFromParsed(body, null);
+  const finalInputText = normalizedTurn.inputText || (isStringBody ? body : null);
 
   const payload: ChatLogPayload = {
     userId,
     serverSessionId: undefined,
     clientSessionId,
     clientName: undefined,
-    inputText: rawInputText,
+    inputText: isStringBody ? body : null,
+    parsedInput: isStringBody ? undefined : body,
   };
 
   const match = await resolveSessionMatch(payload, normalizedTurn, finalInputText);

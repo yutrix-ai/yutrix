@@ -38,6 +38,8 @@
         "timeout_eject": {
           "probe": "超时摘流探活 requestId={{requestId}} provider={{providerName}} model={{modelId}} ok={{ok}} status={{statusCode}} latency={{latencyMs}}ms msg={{message}}"
         },
+        "context_compressed": "上下文已自动压缩 requestId={{requestId}} model={{modelId}} compressor={{compressorModelId}} tokens={{estimatedTokens}}->{{afterTokens}} limit={{modelLimit}} fill={{fillPercent}}% olderTurns={{olderTurns}} reason={{reason}}",
+        "context_compress_failed": "上下文压缩跳过/失败 requestId={{requestId}} model={{modelId}} reason={{reason}} tokens={{estimatedTokens}} limit={{modelLimit}} fill={{fillPercent}}%",
         "protocol_adapted": "协议适配 (Anthropic -> OpenAI) provider={{providerName}} model={{modelId}}",
         "protocol_adapted_failed": "协议适配失败 reason={{reasonText}}",
         "timeout": "请求超时 provider={{providerName}} model={{modelId}}",
@@ -238,6 +240,10 @@
         "strictUsageDesc": "启用后，所有请求都将精确计算 token 用量",
         "unknownHostFallback": "允许未知域名回退处理",
         "unknownHostFallbackDesc": "当请求来自未配置的域名时，使用默认路由处理",
+        "contextCompressTitle": "上下文自动压缩",
+        "contextCompressDesc": "当目标模型设置了最大上下文且请求达到设定比例时，自动压缩更早的对话历史（含图片的多模态请求同样适用）。压缩会保留系统提示词与最近两轮（含图片），更早的图片会先由视觉模型生成描述后再摘要。",
+        "contextCompressFillPercent": "自动压缩触发比例（%）",
+        "contextCompressFillPercentHint": "达到模型最大上下文的该百分比时触发自动压缩。范围 10–100，默认 80。未设置最大上下文的模型不会预触发。",
         "loopGuardTitle": "工具循环熔断",
         "loopGuardDesc": "拦住反复失败的工具续写（相同错误或 A-B 乒乓），避免空转烧 Token。关闭后网关不再硬停。",
         "loopGuardEnabled": "启用工具循环硬停",
@@ -701,7 +707,7 @@
     },
     "modelList": {
       "title": "模型列表",
-      "description": "该供应商下可用的模型，系统会自动与此数据同步。「最大上下文」用于长上下文策略路由；「最大输出/输出限额」仅裁剪请求中的 max_tokens。",
+      "description": "该供应商下可用的模型，系统会自动与此数据同步。「最大上下文」用于触发自动上下文压缩（按系统配置比例，默认 80%）及长上下文兜底；「最大输出/输出限额」仅裁剪请求中的 max_tokens。",
       "refresh": "刷新模型",
       "refreshing": "正在刷新...",
       "enableAll": "一键启用",
@@ -721,7 +727,7 @@
         "outputPrice": "输出 $/1M"
       },
       "hints": {
-        "contextWindow": "模型总上下文窗口，用于长上下文策略路由。留空则不预判，依赖上游错误后 fallback。",
+        "contextWindow": "模型总上下文窗口。达到系统配置比例（默认 80%）时自动压缩历史上下文（含图片请求）；留空则不预触发，仅在上游报错后处理。",
         "maxOutput": "仅裁剪请求中的 max_tokens，不参与上下文路由。"
       },
       "placeholders": {
@@ -889,11 +895,7 @@
       "configureTarget": "配置目标",
       "searchPlaceholder": "搜索供应商或模型名称...",
       "noResults": "未找到匹配的供应商或模型",
-      "clearSelection": "清空所选目标",
-      "overflowAction": "超限处理",
-      "overflowActionHint": "达到窗口 80% 时：转到长上下文，或留在原模型上压缩历史。压缩时最近两轮（含图片）原样保留，更早的图片由本层视觉模型写成描述。",
-      "overflowLong": "走长上下文",
-      "overflowCompress": "就地压缩"
+      "clearSelection": "清空所选目标"
     },
     "placeholders": {
       "name": "例如：默认 OpenAI 路由",

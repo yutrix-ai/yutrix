@@ -270,6 +270,10 @@ export async function checkConcurrencyFallback(
   logAction: (log: any) => void,
   incomingProtocol: string
 ): Promise<FallbackResult | null> {
+  if (!(provQueue.active + provQueue.pending >= provQueue.concurrency)) {
+    return null;
+  }
+
   const nextTarget = await resolveFallbackTarget(
     route,
     currentAttempt.providerId,

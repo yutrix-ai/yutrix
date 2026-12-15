@@ -1,5 +1,6 @@
 import { logAction } from "./actionLogger";
 import { countOpenAiTokens, isOpenAiTokenizerModel } from "./openaiTokenizer";
+import { getCachedProxyAgent } from "./proxyAgent";
 
 type TokenizerModule = {
   AutoTokenizer: {
@@ -193,7 +194,8 @@ async function loadTokenizerModule(): Promise<TokenizerModule> {
           if (proxyUrl) {
             const undici = await import("undici");
             const uFetch = undici.fetch as any;
-            return uFetch(url, { ...options, dispatcher: new undici.ProxyAgent(proxyUrl) });
+            const dispatcher = await getCachedProxyAgent(proxyUrl);
+            return uFetch(url, { ...options, dispatcher });
           }
           return originalFetch(url, options);
         };
@@ -270,7 +272,7 @@ export function estimateTokensFallback(text: string): number {
     asciiRunLength = 0;
   };
 
-  for (const char of Array.from(text)) {
+  for (const char of text) {
     if (isAsciiChar(char)) {
       asciiRunLength += 1;
       continue;
