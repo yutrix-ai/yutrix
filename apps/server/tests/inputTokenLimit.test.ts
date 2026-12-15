@@ -86,6 +86,30 @@ describe("input token truncation", () => {
     expect(content).not.toContain("\uFFFD");
   });
 
+  it("truncates a 1MB+ single message without blocking the event loop", async () => {
+    const huge = `HEAD_START_${"😀x\n".repeat(400_000)}_TAIL_END`;
+    const body = {
+      model: "gpt-4o",
+      messages: [{ role: "user", content: huge }],
+    };
+    const t0 = Date.now();
+    const result = await applyInputTokenLimit(body, {
+      ...baseConfig,
+      maxInputTokens: 256_000,
+    });
+    const elapsedMs = Date.now() - t0;
+
+    expect(result.truncated).toBe(true);
+    expect(result.textTruncated).toBe(true);
+    expect(result.finalTokens).toBeLessThanOrEqual(result.budgetTokens);
+    expect(body.messages[0].content.startsWith("HEAD_START_")).toBe(true);
+    expect(body.messages[0].content.endsWith("_TAIL_END")).toBe(true);
+    expect(body.messages[0].content).not.toContain("\uFFFD");
+    // Ensure UTF-16 surrogates are well-formed (not split).
+    expect(body.messages[0].content.isWellFormed()).toBe(true);
+    expect(elapsedMs).toBeLessThan(1500);
+  });
+
   it("keeps Anthropic tool_use and tool_result messages in the same surviving turn", async () => {
     const body = {
       model: "claude-sonnet-4-5",

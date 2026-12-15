@@ -91,18 +91,17 @@ describe("Long-context degrade chain (gateway integration)", () => {
     ],
   });
 
-  // 2 turns (3 messages) so there is no older turn/exchange to summarize, ~10.7K tokens total.
+  // 1 turn with tiny text and 2 images (8192 image tokens > 8000 window) — nothing to summarize.
   const uncompressibleImagePayload = () => ({
     model: "vis-1",
     stream: false,
     messages: [
-      { role: "user", content: "context " + "x".repeat(20000) },
-      { role: "assistant", content: "noted" },
       {
         role: "user",
         content: [
           { type: "text", text: "describe" },
-          { type: "image_url", image_url: { url: "data:image/png;base64,mock" } },
+          { type: "image_url", image_url: { url: "data:image/png;base64,mock1" } },
+          { type: "image_url", image_url: { url: "data:image/png;base64,mock2" } },
         ],
       },
     ],

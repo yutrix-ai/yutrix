@@ -40,6 +40,11 @@ const CAPTION_MAX_TOKENS = 800;
 const CAPTION_PROMPT_TOKENS = 400;
 const COMPRESSOR_TIMEOUT_MS = 20_000;
 const COMPRESS_TOTAL_BUDGET_MS = 40_000;
+const SINGLE_MSG_TOTAL_BUDGET_MS = 45_000;
+const SINGLE_MSG_CHUNK_TOKENS = 100_000;
+const MAX_SINGLE_MSG_CHUNKS = 8;
+const SINGLE_MSG_CONCURRENCY = 2;
+const SINGLE_MSG_CHUNK_MAX_TOKENS = 1_000;
 const MAX_COMPRESSOR_CANDIDATES = 4;
 const MAX_COMPRESS_TRANSCRIPT_TOKENS = 180_000;
 const SUMMARY_CACHE_VERSION = "v1";
@@ -782,6 +787,578 @@ async function loadModelContextLimit(providerId: string, modelId: string): Promi
   return resolveModelContextWindow(rows[0] ?? null).limit;
 }
 
+type CompressorCandidate = {
+  providerId: string;
+  modelId: string;
+  protocol: string;
+  contextLimit: number;
+};
+
+async function collectCompressorCandidates(options: {
+  route: any;
+  incomingProtocol: string;
+  layerIndex: number;
+  currentProviderId: string;
+  currentModelId: string;
+  currentProtocol: string;
+  currentContextLimit: number;
+  effectiveUsageTokens: number;
+}): Promise<CompressorCandidate[]> {
+  const rawCandidates: CompressorCandidate[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (candidate: CompressorCandidate) => {
+    if (rawCandidates.length >= MAX_COMPRESSOR_CANDIDATES) return;
+    if (!candidate.providerId || !candidate.modelId) return;
+    const key = `${candidate.providerId}::${candidate.modelId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    rawCandidates.push(candidate);
+  };
+
+  const isClassic = isClassicRoutingMode(options.route);
+  if (!isClassic) {
+    const exclude = new Set<string>();
+    for (let step = 0; step < MAX_COMPRESSOR_CANDIDATES; step++) {
+      const longTarget = await findLongContextTarget({
+        route: options.route,
+        startIndex: options.layerIndex,
+        incomingProtocol: options.incomingProtocol,
+        estimatedTokens: options.effectiveUsageTokens,
+        exclude,
+      });
+      if (!longTarget) break;
+      exclude.add(`${longTarget.providerId}::${longTarget.modelId}`);
+      pushCandidate({
+        providerId: longTarget.providerId,
+        modelId: longTarget.modelId,
+        protocol: longTarget.providerProtocol || "openai",
+        contextLimit: longTarget.contextLimit,
+      });
+    }
+  }
+
+  pushCandidate({
+    providerId: options.currentProviderId,
+    modelId: options.currentModelId,
+    protocol: options.currentProtocol || "openai",
+    contextLimit: options.currentContextLimit,
+  });
+
+  if (rawCandidates.length < MAX_COMPRESSOR_CANDIDATES) {
+    let parsedTargets: any[] = [];
+    try {
+      const parsed = typeof options.route?.targets === "string"
+        ? JSON.parse(options.route.targets)
+        : options.route?.targets;
+      parsedTargets = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      parsedTargets = [];
+    }
+    const start = Math.max(0, Math.min(options.layerIndex, parsedTargets.length));
+    const layerOrder: number[] = [];
+    for (let i = start; i < parsedTargets.length; i++) layerOrder.push(i);
+    for (let i = 0; i < start; i++) layerOrder.push(i);
+
+    for (const idx of layerOrder) {
+      if (rawCandidates.length >= MAX_COMPRESSOR_CANDIDATES) break;
+      const target = parsedTargets[idx];
+      if (!target) continue;
+      if (!isClassic) {
+        const lcRule = getStrategyRuleForLayer(options.route, idx, "long_context");
+        if (lcRule?.providerId && lcRule?.modelId && !seen.has(`${lcRule.providerId}::${lcRule.modelId}`)) {
+          pushCandidate({
+            providerId: lcRule.providerId,
+            modelId: lcRule.modelId,
+            protocol: lcRule.providerProtocol || "openai",
+            contextLimit: await loadModelContextLimit(lcRule.providerId, lcRule.modelId),
+          });
+        }
+      }
+      if (
+        rawCandidates.length < MAX_COMPRESSOR_CANDIDATES
+        && target.providerId
+        && target.modelId
+        && !seen.has(`${target.providerId}::${target.modelId}`)
+      ) {
+        pushCandidate({
+          providerId: target.providerId,
+          modelId: target.modelId,
+          protocol: target.providerProtocol || "openai",
+          contextLimit: await loadModelContextLimit(target.providerId, target.modelId),
+        });
+      }
+    }
+  }
+
+  return sortCandidatesByCooldown(rawCandidates);
+}
+
+function sortCandidatesByCooldown(rawCandidates: CompressorCandidate[]): CompressorCandidate[] {
+  const now = Date.now();
+  const healthy: CompressorCandidate[] = [];
+  const cooled: Array<{ candidate: CompressorCandidate; expiresAt: number }> = [];
+  for (const candidate of rawCandidates) {
+    const exp = getCompressorCooldownExpiry(`${candidate.providerId}::${candidate.modelId}`, now);
+    if (exp > 0) cooled.push({ candidate, expiresAt: exp });
+    else healthy.push(candidate);
+  }
+  cooled.sort((a, b) => a.expiresAt - b.expiresAt);
+  return [...healthy, ...cooled.map((c) => c.candidate)];
+}
+
+async function summarizeWithCandidates(options: {
+  candidates: CompressorCandidate[];
+  prompt: string;
+  promptTokens: number;
+  maxTokens: number;
+  remainingMs: () => number;
+  signal?: AbortSignal;
+}): Promise<{ summary: string; compressorModelId: string; attempted: boolean; aborted: boolean; details: string[] }> {
+  const details: string[] = [];
+  let attempted = false;
+  const ordered = sortCandidatesByCooldown(options.candidates);
+  for (const candidate of ordered) {
+    if (options.signal?.aborted) {
+      return { summary: "", compressorModelId: "", attempted, aborted: true, details: [...details, "client_aborted"] };
+    }
+    const budgetLeft = options.remainingMs();
+    if (budgetLeft < 1500) {
+      details.push("budget_exhausted");
+      break;
+    }
+
+    const maxInputBudget = candidate.contextLimit > 0
+      ? Math.min(candidate.contextLimit - options.maxTokens - 50, MAX_COMPRESS_TRANSCRIPT_TOKENS)
+      : MAX_COMPRESS_TRANSCRIPT_TOKENS;
+    let promptText = options.prompt;
+    if (options.promptTokens > maxInputBudget) {
+      const shrunk = shrinkTranscriptToTokenBudget(options.prompt, maxInputBudget);
+      if (!shrunk) {
+        details.push(`${candidate.modelId}:window_too_small`);
+        continue;
+      }
+      promptText = shrunk;
+    }
+
+    const upstream = await loadUpstream(candidate.providerId, candidate.modelId, candidate.protocol);
+    if (!upstream) {
+      details.push(`${candidate.modelId}:no_upstream`);
+      continue;
+    }
+    attempted = true;
+
+    const key = `${candidate.providerId}::${candidate.modelId}`;
+    const callRes = await callModel({
+      ...upstream,
+      content: promptText,
+      maxTokens: options.maxTokens,
+      timeoutMs: Math.min(COMPRESSOR_TIMEOUT_MS, budgetLeft),
+      signal: options.signal,
+    });
+    if (callRes.text) {
+      compressorCooldowns.delete(key);
+      return { summary: callRes.text, compressorModelId: candidate.modelId, attempted, aborted: false, details };
+    }
+    if (callRes.error === "client_aborted") {
+      return { summary: "", compressorModelId: "", attempted, aborted: true, details: [...details, "client_aborted"] };
+    }
+    if (isTransientCompressorFailure(callRes.error, callRes.status)) {
+      noteCompressorFailure(key);
+    }
+    details.push(`${candidate.modelId}:${callRes.error || "empty"}(${callRes.latencyMs}ms)`);
+  }
+  return { summary: "", compressorModelId: "", attempted, aborted: false, details };
+}
+
+function charRoughTokenWeight(code: number): number {
+  if (code <= 0x7f) return 0.33;
+  if (code >= 0x4e00 && code <= 0x9fff) return 1.2;
+  return 0.5;
+}
+
+function estimateStringRoughTokens(text: string): number {
+  let tokens = 0;
+  for (let i = 0; i < text.length; i++) tokens += charRoughTokenWeight(text.charCodeAt(i));
+  return Math.ceil(tokens);
+}
+
+function clampSurrogateEnd(text: string, index: number): number {
+  const i = Math.max(0, Math.min(text.length, index));
+  if (i > 0 && i < text.length) {
+    const prev = text.charCodeAt(i - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) return i - 1;
+  }
+  return i;
+}
+
+function clampSurrogateStart(text: string, index: number): number {
+  const i = Math.max(0, Math.min(text.length, index));
+  if (i > 0 && i < text.length) {
+    const curr = text.charCodeAt(i);
+    if (curr >= 0xdc00 && curr <= 0xdfff) return i + 1;
+  }
+  return i;
+}
+
+function snapToNewline(text: string, index: number, windowChars: number, direction: "back" | "forward"): number {
+  if (direction === "back") {
+    const min = Math.max(0, index - windowChars);
+    const nl = text.lastIndexOf("\n", index);
+    return clampSurrogateEnd(text, nl >= min ? nl : index);
+  }
+  const max = Math.min(text.length, index + windowChars);
+  const nl = text.indexOf("\n", index);
+  return clampSurrogateStart(text, nl !== -1 && nl <= max ? nl + 1 : index);
+}
+
+function splitTextIntoRoughTokenChunks(text: string, maxChunkTokens: number): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    let acc = 0;
+    let end = start;
+    while (end < text.length) {
+      const w = charRoughTokenWeight(text.charCodeAt(end));
+      if (acc + w > maxChunkTokens && end > start) break;
+      acc += w;
+      end++;
+    }
+    if (end < text.length) {
+      const snapped = snapToNewline(text, end, Math.min(1000, Math.floor((end - start) * 0.15)), "back");
+      if (snapped > start) end = snapped;
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  return chunks.filter((c) => c.length > 0);
+}
+
+function trimMiddleForChunkCap(middle: string, maxTotalTokens: number): string {
+  if (estimateStringRoughTokens(middle) <= maxTotalTokens) return middle;
+  const headBudget = Math.floor(maxTotalTokens * 0.25);
+  const tailBudget = Math.max(100, maxTotalTokens - headBudget);
+  let acc = 0;
+  let headEnd = 0;
+  while (headEnd < middle.length && acc < headBudget) {
+    acc += charRoughTokenWeight(middle.charCodeAt(headEnd));
+    headEnd++;
+  }
+  acc = 0;
+  let tailStart = middle.length;
+  while (tailStart > headEnd && acc < tailBudget) {
+    tailStart--;
+    acc += charRoughTokenWeight(middle.charCodeAt(tailStart));
+  }
+  headEnd = snapToNewline(middle, headEnd, 800, "back");
+  tailStart = snapToNewline(middle, tailStart, 800, "forward");
+  if (headEnd >= tailStart) return middle;
+  return `${middle.slice(0, headEnd)}${TRANSCRIPT_TRUNCATION_MARKER}${middle.slice(tailStart)}`;
+}
+
+type TextSlot = {
+  length: number;
+  get(): string;
+  set(value: string): void;
+};
+
+function findLargestCompressibleTextSlot(root: any): TextSlot | null {
+  let best: TextSlot | null = null;
+  const consider = (text: string, get: () => string, set: (v: string) => void) => {
+    if (!best || text.length > best.length) {
+      best = { length: text.length, get, set };
+    }
+  };
+  const visitContent = (node: any) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        const part = node[i];
+        if (typeof part === "string") {
+          consider(part, () => node[i], (v) => { node[i] = v; });
+        } else if (part && typeof part === "object") {
+          if (typeof part.text === "string" && (part.type === "text" || part.type === "input_text" || !part.type)) {
+            consider(part.text, () => part.text, (v) => { part.text = v; });
+          } else if (typeof part.input_text === "string") {
+            consider(part.input_text, () => part.input_text, (v) => { part.input_text = v; });
+          } else if (typeof part.content === "string") {
+            consider(part.content, () => part.content, (v) => { part.content = v; });
+          } else if (Array.isArray(part.content)) {
+            visitContent(part.content);
+          }
+        }
+      }
+      return;
+    }
+    if (typeof node === "object" && typeof node.text === "string") {
+      consider(node.text, () => node.text, (v) => { node.text = v; });
+    }
+  };
+
+  if (Array.isArray(root?.messages)) {
+    for (const msg of root.messages) {
+      if (!msg || typeof msg !== "object" || isSystemLike(msg)) continue;
+      if (typeof msg.content === "string") {
+        consider(msg.content, () => msg.content, (v) => { msg.content = v; });
+      } else {
+        visitContent(msg.content);
+      }
+    }
+  } else {
+    for (const key of ["prompt", "input"]) {
+      if (typeof root?.[key] === "string") {
+        consider(root[key], () => root[key], (v) => { root[key] = v; });
+      } else if (Array.isArray(root?.[key])) {
+        visitContent(root[key]);
+      }
+    }
+  }
+  return best;
+}
+
+function sha256Text(prefix: string, text: string): string {
+  const h = crypto.createHash("sha256");
+  h.update(prefix);
+  h.update("|");
+  h.update(text);
+  return h.digest("hex");
+}
+
+function buildSingleMessageChunkPrompt(options: {
+  chunk: string;
+  index: number;
+  total: number;
+  headHint: string;
+  tailHint: string;
+}): string {
+  return [
+    `You are compressing part ${options.index + 1} of ${options.total} from the middle of a very long single user message so a downstream model can still complete the user's request accurately.`,
+    "Preserve key facts, requirements, definitions, numbers, dates, names, file paths, code symbols, APIs, errors, and conclusions verbatim when important.",
+    "Drop repetitive boilerplate, duplicated logs, and filler. Write in the same language as the content. Do not invent details. Keep this summary under 600 words.",
+    options.headHint ? `\nOpening context (for relevance only):\n${options.headHint}` : "",
+    options.tailHint ? `\nClosing context (for relevance only):\n${options.tailHint}` : "",
+    `\nContent part ${options.index + 1}/${options.total}:\n${options.chunk}`,
+  ].filter(Boolean).join("\n");
+}
+
+function planSingleTurnTailCompression(body: any): CompressionPlan | null {
+  const messages: ChatMessage[] = Array.isArray(body?.messages) ? body.messages : [];
+  if (messages.length === 0) return null;
+  const systemMessages = messages.filter(isSystemLike);
+  const conversation = messages.filter((message) => !isSystemLike(message));
+  const turns = splitTurns(conversation);
+  if (turns.length !== 2) return null;
+  const olderTokens = estimateInputTokensRough({ messages: turns[0] });
+  const keptTokens = estimateInputTokensRough({ messages: turns[1] });
+  // Only drop turn 0 into a summary when it holds substantial context; if turn 0 is tiny
+  // and turn 1 alone is huge, let single-message compression compress turn 1 instead.
+  if (olderTokens < 500 || (keptTokens >= 8_000 && olderTokens < keptTokens * 0.25)) {
+    return null;
+  }
+  return {
+    systemMessages,
+    older: turns[0],
+    kept: turns[1],
+    olderTurns: 1,
+  };
+}
+
+async function compressOversizedSingleMessage(options: {
+  route: any;
+  body: any;
+  incomingProtocol: string;
+  layerIndex: number;
+  currentProviderId: string;
+  currentModelId: string;
+  currentProtocol: string;
+  currentContextLimit: number;
+  cacheScope: string;
+  startedAt: number;
+  signal?: AbortSignal;
+}): Promise<CompressResult | null> {
+  const elapsed = () => Date.now() - options.startedAt;
+  const probeSlot = findLargestCompressibleTextSlot(options.body);
+  if (!probeSlot) return null;
+  const originalText = probeSlot.get();
+  const slotTokens = estimateStringRoughTokens(originalText);
+  const minSlotTokens = options.currentContextLimit > 0
+    ? Math.min(8_000, Math.max(1_500, Math.floor(options.currentContextLimit * 0.35)))
+    : 8_000;
+  if (slotTokens < minSlotTokens) return null;
+
+  const keepEdgeTokens = options.currentContextLimit > 0
+    ? Math.min(2_500, Math.floor(options.currentContextLimit * 0.12))
+    : 2_500;
+  const edgeChars = Math.min(4_000, Math.max(400, keepEdgeTokens * 2));
+  if (originalText.length <= edgeChars * 2 + 1_000) return null;
+
+  const headEnd = snapToNewline(originalText, edgeChars, 400, "back");
+  const tailStart = snapToNewline(originalText, originalText.length - edgeChars, 400, "forward");
+  if (tailStart - headEnd < 1_000) return null;
+
+  const head = originalText.slice(0, headEnd);
+  const tail = originalText.slice(tailStart);
+  const rawMiddle = originalText.slice(headEnd, tailStart);
+  const middleHash = sha256Text(`single:${SUMMARY_CACHE_VERSION}:${options.cacheScope}`, rawMiddle);
+
+  const buildResultBody = (merged: string, partCount: number) => {
+    const next = cloneJsonSharingStrings(options.body);
+    const slot = findLargestCompressibleTextSlot(next);
+    if (!slot) return next;
+    const label = partCount > 1 ? `compressed middle section, ${partCount} parts` : "compressed middle section";
+    slot.set(`${head}\n\n${SUMMARY_MARKER} (${label})\n${merged.trim()}\n[/yutrix-context-summary]\n\n${tail}`);
+    return next;
+  };
+
+  const cachedMerged = getCachedSummary(middleHash);
+  if (cachedMerged) {
+    return {
+      ok: true,
+      body: buildResultBody(cachedMerged, 1),
+      olderTurns: 1,
+      compressorModelId: "cache",
+      cached: true,
+      latencyMs: elapsed(),
+    };
+  }
+
+  const existingInFlight = inFlightSummaries.get(middleHash);
+  if (existingInFlight) {
+    const shared = await existingInFlight.catch(() => "");
+    if (options.signal?.aborted) {
+      return { ok: false, reason: "compressor_failed", detail: "client_aborted", latencyMs: elapsed() };
+    }
+    if (shared) {
+      return {
+        ok: true,
+        body: buildResultBody(shared, 1),
+        olderTurns: 1,
+        compressorModelId: "cache",
+        cached: true,
+        latencyMs: elapsed(),
+      };
+    }
+  }
+
+  let resolveShared!: (val: string) => void;
+  const sharedPromise = new Promise<string>((resolve) => { resolveShared = resolve; });
+  inFlightSummaries.set(middleHash, sharedPromise);
+
+  try {
+    const deadline = options.startedAt + SINGLE_MSG_TOTAL_BUDGET_MS;
+    const remainingMs = () => Math.max(0, deadline - Date.now());
+    const candidates = await collectCompressorCandidates({
+      route: options.route,
+      incomingProtocol: options.incomingProtocol,
+      layerIndex: options.layerIndex,
+      currentProviderId: options.currentProviderId,
+      currentModelId: options.currentModelId,
+      currentProtocol: options.currentProtocol,
+      currentContextLimit: options.currentContextLimit,
+      effectiveUsageTokens: SINGLE_MSG_CHUNK_TOKENS,
+    });
+    if (candidates.length === 0) {
+      return { ok: false, reason: "no_compressor", detail: "single_msg:no_candidates", latencyMs: elapsed() };
+    }
+
+    const bestWindowBudget = candidates.reduce((best, c) => {
+      const b = c.contextLimit > 0 ? c.contextLimit - SINGLE_MSG_CHUNK_MAX_TOKENS - 800 : SINGLE_MSG_CHUNK_TOKENS;
+      return Math.max(best, b);
+    }, 0);
+    const chunkTokenCap = Math.max(1_000, Math.min(SINGLE_MSG_CHUNK_TOKENS, bestWindowBudget));
+    const cappedMiddle = trimMiddleForChunkCap(rawMiddle, chunkTokenCap * MAX_SINGLE_MSG_CHUNKS);
+    const chunks = splitTextIntoRoughTokenChunks(cappedMiddle, chunkTokenCap);
+    if (chunks.length === 0) return null;
+
+    const headHint = head.slice(0, 400).trim();
+    const tailHint = tail.slice(Math.max(0, tail.length - 400)).trim();
+    const summaries = new Array<string>(chunks.length);
+    let nextIdx = 0;
+    let allCached = true;
+    let lastModel = "cache";
+    let aborted = false;
+    let attempted = false;
+    const failureDetails: string[] = [];
+
+    const worker = async () => {
+      while (!aborted && failureDetails.length === 0) {
+        const idx = nextIdx++;
+        if (idx >= chunks.length) return;
+        const chunk = chunks[idx];
+        const chunkHash = sha256Text(`chunk:${SUMMARY_CACHE_VERSION}:${options.cacheScope}`, chunk);
+        const hit = getCachedSummary(chunkHash);
+        if (hit) {
+          summaries[idx] = hit;
+          continue;
+        }
+        allCached = false;
+        const prompt = buildSingleMessageChunkPrompt({
+          chunk,
+          index: idx,
+          total: chunks.length,
+          headHint,
+          tailHint,
+        });
+        const promptTokens = estimateStringRoughTokens(prompt) + 64;
+        const res = await summarizeWithCandidates({
+          candidates,
+          prompt,
+          promptTokens,
+          maxTokens: SINGLE_MSG_CHUNK_MAX_TOKENS,
+          remainingMs,
+          signal: options.signal,
+        });
+        if (res.attempted) attempted = true;
+        if (res.aborted) {
+          aborted = true;
+          failureDetails.push("client_aborted");
+          return;
+        }
+        if (!res.summary) {
+          failureDetails.push(`part${idx + 1}/${chunks.length}:${res.details.join(";") || "empty"}`);
+          return;
+        }
+        setCachedSummary(chunkHash, res.summary);
+        summaries[idx] = res.summary;
+        lastModel = res.compressorModelId;
+      }
+    };
+
+    const workerCount = Math.min(SINGLE_MSG_CONCURRENCY, chunks.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (aborted) {
+      return { ok: false, reason: "compressor_failed", detail: "single_msg:client_aborted", latencyMs: elapsed() };
+    }
+    if (failureDetails.length > 0 || summaries.some((s) => !s)) {
+      return {
+        ok: false,
+        reason: attempted ? "empty_summary" : "no_compressor",
+        detail: `single_msg:${failureDetails.join(",") || "incomplete"}`,
+        latencyMs: elapsed(),
+      };
+    }
+
+    const merged = chunks.length === 1
+      ? summaries[0]
+      : summaries.map((s, idx) => `### Part ${idx + 1}/${chunks.length}\n${s}`).join("\n\n");
+    setCachedSummary(middleHash, merged);
+    resolveShared(merged);
+    return {
+      ok: true,
+      body: buildResultBody(merged, chunks.length),
+      olderTurns: chunks.length,
+      compressorModelId: allCached ? "cache" : lastModel,
+      cached: allCached,
+      latencyMs: elapsed(),
+    };
+  } finally {
+    resolveShared("");
+    if (inFlightSummaries.get(middleHash) === sharedPromise) {
+      inFlightSummaries.delete(middleHash);
+    }
+  }
+}
+
 export type CompressResult =
   | { ok: true; body: any; olderTurns: number; compressorModelId: string; cached?: boolean; latencyMs: number }
   | { ok: false; reason: "nothing_to_summarize" | "no_compressor" | "empty_summary" | "compressor_failed"; detail?: string; latencyMs: number };
@@ -802,6 +1379,7 @@ export async function compressGatewayContext(options: {
   const startedAt = Date.now();
   const elapsed = () => Date.now() - startedAt;
   const fillRatio = options.fillRatio ?? COMPRESS_FILL_RATIO;
+  const cacheScope = options.cacheScope || "global";
   let plan = planContextCompression(options.body);
   if (!plan) {
     plan = planToolExchangeCompression(options.body);
@@ -814,9 +1392,34 @@ export async function compressGatewayContext(options: {
       }
     }
   }
-  if (!plan) return { ok: false, reason: "nothing_to_summarize", latencyMs: elapsed() };
-
-  const cacheScope = options.cacheScope || "global";
+  if (!plan) {
+    plan = planSingleTurnTailCompression(options.body);
+  }
+  if (!plan) {
+    const singleResult = await compressOversizedSingleMessage({
+      route: options.route,
+      body: options.body,
+      incomingProtocol: options.incomingProtocol,
+      layerIndex: options.layerIndex,
+      currentProviderId: options.currentProviderId,
+      currentModelId: options.currentModelId,
+      currentProtocol: options.currentProtocol,
+      currentContextLimit: options.currentContextLimit,
+      cacheScope,
+      startedAt,
+      signal: options.signal,
+    });
+    if (singleResult) return singleResult;
+    const msgs: ChatMessage[] = Array.isArray(options.body?.messages) ? options.body.messages : [];
+    const conv = msgs.filter((m) => !isSystemLike(m));
+    const slot = findLargestCompressibleTextSlot(options.body);
+    return {
+      ok: false,
+      reason: "nothing_to_summarize",
+      detail: `turns=${splitTurns(conv).length},exchanges=${splitAtomicExchanges(conv).length},maxTextTokens=${slot ? estimateStringRoughTokens(slot.get()) : 0}`,
+      latencyMs: elapsed(),
+    };
+  }
   const prefixHashes = computePrefixHashes(cacheScope, plan.older);
   const fullHash = prefixHashes[prefixHashes.length - 1];
 
@@ -897,164 +1500,25 @@ export async function compressGatewayContext(options: {
     const usage = await estimateMultimodalInputUsage({
       body: { messages: [{ role: "user", content: transcript }] },
     });
-    const effectiveUsageTokens = Math.min(usage.totalTokens, MAX_COMPRESS_TRANSCRIPT_TOKENS);
-
-    type CompressorCandidate = {
-      providerId: string;
-      modelId: string;
-      protocol: string;
-      contextLimit: number;
-    };
-    const rawCandidates: CompressorCandidate[] = [];
-    const seen = new Set<string>();
-    const pushCandidate = (candidate: CompressorCandidate) => {
-      if (rawCandidates.length >= MAX_COMPRESSOR_CANDIDATES) return;
-      if (!candidate.providerId || !candidate.modelId) return;
-      const key = `${candidate.providerId}::${candidate.modelId}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      rawCandidates.push(candidate);
-    };
-
-    const isClassic = isClassicRoutingMode(options.route);
-    if (!isClassic) {
-      const exclude = new Set<string>();
-      for (let step = 0; step < MAX_COMPRESSOR_CANDIDATES; step++) {
-        const longTarget = await findLongContextTarget({
-          route: options.route,
-          startIndex: options.layerIndex,
-          incomingProtocol: options.incomingProtocol,
-          estimatedTokens: effectiveUsageTokens,
-          exclude,
-        });
-        if (!longTarget) break;
-        exclude.add(`${longTarget.providerId}::${longTarget.modelId}`);
-        pushCandidate({
-          providerId: longTarget.providerId,
-          modelId: longTarget.modelId,
-          protocol: longTarget.providerProtocol || "openai",
-          contextLimit: longTarget.contextLimit,
-        });
-      }
-    }
-
-    pushCandidate({
-      providerId: options.currentProviderId,
-      modelId: options.currentModelId,
-      protocol: options.currentProtocol || "openai",
-      contextLimit: options.currentContextLimit,
+    const candidates = await collectCompressorCandidates({
+      route: options.route,
+      incomingProtocol: options.incomingProtocol,
+      layerIndex: options.layerIndex,
+      currentProviderId: options.currentProviderId,
+      currentModelId: options.currentModelId,
+      currentProtocol: options.currentProtocol,
+      currentContextLimit: options.currentContextLimit,
+      effectiveUsageTokens: Math.min(usage.totalTokens, MAX_COMPRESS_TRANSCRIPT_TOKENS),
     });
-
-    if (rawCandidates.length < MAX_COMPRESSOR_CANDIDATES) {
-      let parsedTargets: any[] = [];
-      try {
-        const parsed = typeof options.route?.targets === "string"
-          ? JSON.parse(options.route.targets)
-          : options.route?.targets;
-        parsedTargets = Array.isArray(parsed) ? parsed : [];
-      } catch {
-        parsedTargets = [];
-      }
-      const start = Math.max(0, Math.min(options.layerIndex, parsedTargets.length));
-      const layerOrder: number[] = [];
-      for (let i = start; i < parsedTargets.length; i++) layerOrder.push(i);
-      for (let i = 0; i < start; i++) layerOrder.push(i);
-
-      for (const idx of layerOrder) {
-        if (rawCandidates.length >= MAX_COMPRESSOR_CANDIDATES) break;
-        const target = parsedTargets[idx];
-        if (!target) continue;
-        if (!isClassic) {
-          const lcRule = getStrategyRuleForLayer(options.route, idx, "long_context");
-          if (lcRule?.providerId && lcRule?.modelId && !seen.has(`${lcRule.providerId}::${lcRule.modelId}`)) {
-            pushCandidate({
-              providerId: lcRule.providerId,
-              modelId: lcRule.modelId,
-              protocol: lcRule.providerProtocol || "openai",
-              contextLimit: await loadModelContextLimit(lcRule.providerId, lcRule.modelId),
-            });
-          }
-        }
-        if (
-          rawCandidates.length < MAX_COMPRESSOR_CANDIDATES
-          && target.providerId
-          && target.modelId
-          && !seen.has(`${target.providerId}::${target.modelId}`)
-        ) {
-          pushCandidate({
-            providerId: target.providerId,
-            modelId: target.modelId,
-            protocol: target.providerProtocol || "openai",
-            contextLimit: await loadModelContextLimit(target.providerId, target.modelId),
-          });
-        }
-      }
-    }
-
-    const now = Date.now();
-    const healthy: CompressorCandidate[] = [];
-    const cooled: Array<{ candidate: CompressorCandidate; expiresAt: number }> = [];
-    for (const candidate of rawCandidates) {
-      const exp = getCompressorCooldownExpiry(`${candidate.providerId}::${candidate.modelId}`, now);
-      if (exp > 0) cooled.push({ candidate, expiresAt: exp });
-      else healthy.push(candidate);
-    }
-    cooled.sort((a, b) => a.expiresAt - b.expiresAt);
-    const candidates = [...healthy, ...cooled.map((c) => c.candidate)];
-
-    let attempted = false;
-    for (const candidate of candidates) {
-      if (options.signal?.aborted) {
-        return { summary: "", compressorModelId: "", attempted, aborted: true, details: [...details, "client_aborted"] };
-      }
-      const budgetLeft = remainingMs();
-      if (budgetLeft < 1500) {
-        details.push("budget_exhausted");
-        break;
-      }
-
-      const maxInputBudget = candidate.contextLimit > 0
-        ? Math.min(candidate.contextLimit - SUMMARY_MAX_TOKENS - 50, MAX_COMPRESS_TRANSCRIPT_TOKENS)
-        : MAX_COMPRESS_TRANSCRIPT_TOKENS;
-      let promptText = transcript;
-      if (usage.totalTokens > maxInputBudget) {
-        const shrunk = shrinkTranscriptToTokenBudget(transcript, maxInputBudget);
-        if (!shrunk) {
-          details.push(`${candidate.modelId}:window_too_small`);
-          continue;
-        }
-        promptText = shrunk;
-      }
-
-      const upstream = await loadUpstream(candidate.providerId, candidate.modelId, candidate.protocol);
-      if (!upstream) {
-        details.push(`${candidate.modelId}:no_upstream`);
-        continue;
-      }
-      attempted = true;
-
-      const key = `${candidate.providerId}::${candidate.modelId}`;
-      const callRes = await callModel({
-        ...upstream,
-        content: promptText,
-        maxTokens: SUMMARY_MAX_TOKENS,
-        timeoutMs: Math.min(COMPRESSOR_TIMEOUT_MS, budgetLeft),
-        signal: options.signal,
-      });
-      if (callRes.text) {
-        compressorCooldowns.delete(key);
-        return { summary: callRes.text, compressorModelId: candidate.modelId, attempted, aborted: false, details };
-      }
-      if (callRes.error === "client_aborted") {
-        return { summary: "", compressorModelId: "", attempted, aborted: true, details: [...details, "client_aborted"] };
-      }
-      if (isTransientCompressorFailure(callRes.error, callRes.status)) {
-        noteCompressorFailure(key);
-      }
-      details.push(`${candidate.modelId}:${callRes.error || "empty"}(${callRes.latencyMs}ms)`);
-    }
-
-    return { summary: "", compressorModelId: "", attempted, aborted: false, details };
+    const res = await summarizeWithCandidates({
+      candidates,
+      prompt: transcript,
+      promptTokens: usage.totalTokens,
+      maxTokens: SUMMARY_MAX_TOKENS,
+      remainingMs,
+      signal: options.signal,
+    });
+    return { ...res, details: [...details, ...res.details] };
   };
 
   let resolveShared!: (val: string) => void;

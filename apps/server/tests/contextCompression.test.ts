@@ -847,4 +847,115 @@ describe("context compression gateway", () => {
       await db.update(schema.providerModels).set({ rawJson: null }).where(eq(schema.providerModels.modelId, "lc-a"));
     }
   });
+
+  it("compresses an oversized 2-turn conversation by summarizing turn 1 and keeping turn 2 verbatim", async () => {
+    const requests: any[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body || "{}"));
+      requests.push(reqBody);
+      if (reqBody.model === "lc-a") {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: "## Goal\nReview the 30KB report." } }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        id: "chatcmpl-2t",
+        object: "chat.completion",
+        created: Date.now(),
+        model: reqBody.model,
+        choices: [{ index: 0, message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const res = await fastify.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      payload: {
+        model: "vis-1",
+        stream: false,
+        messages: [
+          { role: "user", content: "huge first turn " + "a".repeat(30000) },
+          { role: "assistant", content: "acknowledged" },
+          { role: "user", content: "now list the top 3 risks" },
+        ],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(requests.map((r) => r.model)).toEqual(["lc-a", "vis-1"]);
+    const forwarded = requests[1];
+    expect(forwarded.messages[0].content).toContain(SUMMARY_MARKER);
+    expect(forwarded.messages[forwarded.messages.length - 1].content).toBe("now list the top 3 risks");
+  });
+
+  it("compresses the middle of a single oversized user message (preserving head, tail, and images) and caches identical retries", async () => {
+    const requests: any[] = [];
+    let chunkCalls = 0;
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body || "{}"));
+      requests.push(reqBody);
+      if (reqBody.model === "lc-a") {
+        chunkCalls++;
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: `Key facts from middle #${chunkCalls}` } }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        id: "chatcmpl-1m",
+        object: "chat.completion",
+        created: Date.now(),
+        model: reqBody.model,
+        choices: [{ index: 0, message: { role: "assistant", content: "analyzed" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const hugeText = `OPENING_INSTRUCTION: analyze contract.\n${"clause detail line.\n".repeat(2000)}CLOSING_FORMAT: return JSON.`;
+    const payload = {
+      model: "vis-1",
+      stream: false,
+      messages: [
+        { role: "system", content: "You are an analyst." },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: hugeText },
+            { type: "image_url", image_url: { url: "data:image/png;base64,ATTACHED_IMG" } },
+          ],
+        },
+      ],
+    };
+
+    const r1 = await fastify.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      payload,
+    });
+    expect(r1.statusCode).toBe(200);
+    expect(chunkCalls).toBeGreaterThanOrEqual(1);
+    const forwarded1 = requests[requests.length - 1];
+    const textPart1 = forwarded1.messages[1].content[0].text;
+    expect(textPart1).toContain("OPENING_INSTRUCTION: analyze contract.");
+    expect(textPart1).toContain("CLOSING_FORMAT: return JSON.");
+    expect(textPart1).toContain(SUMMARY_MARKER);
+    expect(textPart1).toContain("Key facts from middle #1");
+    expect(textPart1.length).toBeLessThan(hugeText.length);
+    expect(forwarded1.messages[1].content[1].image_url.url).toContain("ATTACHED_IMG");
+
+    // Second identical request hits exact middle cache (0 extra chunk calls).
+    requests.length = 0;
+    const prevCalls = chunkCalls;
+    const r2 = await fastify.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      payload,
+    });
+    expect(r2.statusCode).toBe(200);
+    expect(chunkCalls).toBe(prevCalls);
+    expect(requests.map((r) => r.model)).toEqual(["vis-1"]);
+  });
 });

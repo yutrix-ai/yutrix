@@ -98,63 +98,125 @@ function splitConversationTurns(messages: ChatMessage[]): ChatMessage[][] {
   return turns;
 }
 
-function segmentText(text: string): string[] {
+const FAST_SLICE_CHAR_THRESHOLD = 16_384;
+let cachedGraphemeSegmenter: any | null | undefined;
+
+function getGraphemeSegmenter(): any | null {
+  if (cachedGraphemeSegmenter !== undefined) return cachedGraphemeSegmenter;
   const Segmenter = (Intl as any).Segmenter;
-  if (Segmenter) {
-    const segmenter = new Segmenter("zh-CN", { granularity: "grapheme" });
+  cachedGraphemeSegmenter = Segmenter ? new Segmenter("zh-CN", { granularity: "grapheme" }) : null;
+  return cachedGraphemeSegmenter;
+}
+
+function segmentText(text: string): string[] {
+  const segmenter = getGraphemeSegmenter();
+  if (segmenter) {
     return Array.from(segmenter.segment(text), (segment: any) => segment.segment);
   }
   return Array.from(text);
 }
 
-function makeHeadTailText(text: string, keepSegments: number): string {
-  const segments = segmentText(text);
-  if (keepSegments >= segments.length) return text;
-  if (keepSegments <= 0) return TRUNCATION_MARKER.trim();
+function adjustSurrogateBoundaryEnd(text: string, index: number): number {
+  const clamped = Math.max(0, Math.min(text.length, index));
+  if (clamped > 0 && clamped < text.length) {
+    const prev = text.charCodeAt(clamped - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) return clamped - 1;
+  }
+  return clamped;
+}
 
-  const headCount = Math.ceil(keepSegments * 0.65);
-  const tailCount = Math.max(0, keepSegments - headCount);
-  const head = segments.slice(0, headCount).join("");
-  const tail = tailCount > 0 ? segments.slice(segments.length - tailCount).join("") : "";
-  return `${head}${TRUNCATION_MARKER}${tail}`;
+function adjustSurrogateBoundaryStart(text: string, index: number): number {
+  const clamped = Math.max(0, Math.min(text.length, index));
+  if (clamped > 0 && clamped < text.length) {
+    const curr = text.charCodeAt(clamped);
+    if (curr >= 0xdc00 && curr <= 0xdfff) return clamped + 1;
+  }
+  return clamped;
+}
+
+function makeHeadTailFromUnits(text: string, keepUnits: number, precomputedSegments?: string[]): string {
+  if (precomputedSegments) {
+    if (keepUnits >= precomputedSegments.length) return text;
+    if (keepUnits <= 0) return TRUNCATION_MARKER.trim();
+    const headCount = Math.ceil(keepUnits * 0.65);
+    const tailCount = Math.max(0, keepUnits - headCount);
+    const head = precomputedSegments.slice(0, headCount).join("");
+    const tail = tailCount > 0 ? precomputedSegments.slice(precomputedSegments.length - tailCount).join("") : "";
+    return `${head}${TRUNCATION_MARKER}${tail}`;
+  }
+  if (keepUnits >= text.length) return text;
+  if (keepUnits <= 0) return TRUNCATION_MARKER.trim();
+  const headEnd = adjustSurrogateBoundaryEnd(text, Math.ceil(keepUnits * 0.65));
+  const tailCount = Math.max(0, keepUnits - headEnd);
+  const tailStart = tailCount > 0 ? adjustSurrogateBoundaryStart(text, text.length - tailCount) : text.length;
+  if (headEnd >= tailStart) return text;
+  return `${text.slice(0, headEnd)}${TRUNCATION_MARKER}${text.slice(tailStart)}`;
+}
+
+function shrinkTextToTokenBudget(
+  originalText: string,
+  overheadTokens: number,
+  budgetTokens: number,
+): string | null {
+  const segments = originalText.length <= FAST_SLICE_CHAR_THRESHOLD ? segmentText(originalText) : undefined;
+  let low = 0;
+  let high = segments ? segments.length : originalText.length;
+  let best: string | null = null;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = makeHeadTailFromUnits(originalText, mid, segments);
+    if (overheadTokens + estimateInputTokensRough(candidate) <= budgetTokens) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 interface TextTarget {
   length: number;
+  get(): string;
   set(value: string): void;
 }
 
 function collectTextTargets(value: any): TextTarget[] {
   const targets: TextTarget[] = [];
-  const visit = (node: any, setter?: (value: string) => void) => {
+  const visit = (node: any, getter?: () => string, setter?: (value: string) => void) => {
     if (typeof node === "string") {
-      if (setter) targets.push({ length: segmentText(node).length, set: setter });
+      if (getter && setter) targets.push({ length: node.length, get: getter, set: setter });
       return;
     }
     if (!node || typeof node !== "object") return;
 
     if (Array.isArray(node)) {
-      node.forEach((item, index) => visit(item, (value) => {
-        node[index] = value;
-      }));
+      node.forEach((item, index) => visit(
+        item,
+        () => node[index],
+        (value) => { node[index] = value; },
+      ));
       return;
     }
 
     if (typeof node.text === "string") {
       targets.push({
-        length: segmentText(node.text).length,
+        length: node.text.length,
+        get: () => node.text,
         set: (value) => { node.text = value; },
       });
     }
     if (typeof node.input_text === "string") {
       targets.push({
-        length: segmentText(node.input_text).length,
+        length: node.input_text.length,
+        get: () => node.input_text,
         set: (value) => { node.input_text = value; },
       });
     }
     if (typeof node.content === "string") {
       targets.push({
-        length: segmentText(node.content).length,
+        length: node.content.length,
+        get: () => node.content,
         set: (value) => { node.content = value; },
       });
     } else if (Array.isArray(node.content)) {
@@ -169,7 +231,8 @@ function collectTextTargets(value: any): TextTarget[] {
 function collectMessageTextTargets(message: ChatMessage): TextTarget[] {
   if (typeof message.content === "string") {
     return [{
-      length: segmentText(message.content).length,
+      length: message.content.length,
+      get: () => message.content,
       set: (value) => { message.content = value; },
     }];
   }
@@ -181,7 +244,8 @@ function collectBodyTextTargets(body: any): TextTarget[] {
   for (const key of ["prompt", "input", "instructions", "system"]) {
     if (typeof body?.[key] === "string") {
       targets.push({
-        length: segmentText(body[key]).length,
+        length: body[key].length,
+        get: () => body[key],
         set: (value) => { body[key] = value; },
       });
     } else if (body?.[key] !== undefined) {
@@ -230,24 +294,35 @@ function collectBodyRawTextTargets(body: any): string[] {
   return texts;
 }
 
+function hasComplexInputNode(value: any): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(hasComplexInputNode);
+  if (
+    value.type === "tool_use"
+    || value.type === "tool_result"
+    || isImageLikeContent(value)
+    || (typeof value.type === "string" && value.type.startsWith("image"))
+  ) {
+    return true;
+  }
+  for (const key of Object.keys(value)) {
+    if (key.startsWith("image") || key === "tool_use" || key === "tool_result") return true;
+    const child = value[key];
+    if (child && typeof child === "object" && hasComplexInputNode(child)) return true;
+  }
+  return false;
+}
+
 function computeBudget(maxInputTokens: number, providerProtocol: string, body: any): number {
   const hasComplexInputs = Boolean(
     body?.tools ||
     body?.functions ||
-    safeJson(body).includes('"image') ||
-    safeJson(body).includes('"tool_use"') ||
-    safeJson(body).includes('"tool_result"'),
+    hasComplexInputNode(body),
   );
   const ratio = providerProtocol === "anthropic"
     ? (hasComplexInputs ? 0.2 : 0.15)
     : (hasComplexInputs ? 0.1 : 0.06);
   return Math.max(1, Math.floor(maxInputTokens * (1 - ratio)));
-}
-
-function getTargetText(message: ChatMessage, target: TextTarget): string {
-  const candidates = collectRawTextTargets(message.content);
-  const match = candidates.find((candidate) => segmentText(candidate).length === target.length);
-  return match || candidates.sort((a, b) => b.length - a.length)[0] || "";
 }
 
 /** Clone-and-measure without mutating the outbound body. */
@@ -291,26 +366,13 @@ export async function applyInputTokenLimit(
       throw new InputTokenLimitError("请求输入超过 token 限制，且没有可截断的文本内容。");
     }
 
-    const originalText = collectBodyRawTextTargets(body).sort((a, b) => b.length - a.length)[0] || "";
-    let low = 0;
-    let high = segmentText(originalText).length;
-    let best: any = null;
-    while (low <= high) {
-      const mid = Math.floor((low + high) / 2);
-      const candidate = cloneJson(textBody);
-      const candidateTargets = collectBodyTextTargets(candidate).sort((a, b) => b.length - a.length);
-      candidateTargets[0].set(makeHeadTailText(originalText, mid));
-      
-      const candidateTokensEst = await estimateMultimodalInputUsage({ body: candidate, modelId: config.modelId, tokenizerRepo: config.tokenizerRepo, weightProxyUrl: config.proxyUrl });
-      
-      if (candidateTokensEst.totalTokens <= budgetTokens) {
-        best = candidate;
-        low = mid + 1;
-      } else {
-        high = mid - 1;
-      }
-    }
-    if (!best) throw new InputTokenLimitError("请求输入超过 token 限制，且无法在保留必要结构后满足限制。");
+    const originalText = targets[0].get();
+    // +1 guards against Math.ceil rounding when swapping one JSON-stringified field.
+    const overheadTokens = Math.max(0, originalTokens - estimateInputTokensRough(originalText) + 1);
+    const shrunk = shrinkTextToTokenBudget(originalText, overheadTokens, budgetTokens);
+    if (shrunk === null) throw new InputTokenLimitError("请求输入超过 token 限制，且无法在保留必要结构后满足限制。");
+    targets[0].set(shrunk);
+    const best = textBody;
     Object.keys(body).forEach((key) => delete body[key]);
     Object.assign(body, best);
     
@@ -371,38 +433,22 @@ export async function applyInputTokenLimit(
         throw new InputTokenLimitError("最新用户请求超过输入 token 限制，且没有可安全截断的文本内容。");
       }
 
-      const originalTargetLength = targetInfo.target.length;
-      let low = 0;
-      let high = originalTargetLength;
-      let bestTurn: ChatMessage[] | null = null;
-
-      while (low <= high) {
-        const mid = Math.floor((low + high) / 2);
-        const candidateTurn = cloneJson(working);
-        const candidateTarget = findBestTextTarget(candidateTurn);
-        if (!candidateTarget) break;
-
-        const originalTextTarget = findBestTextTarget(turn);
-        if (!originalTextTarget) break;
-        const originalText = getTargetText(originalTextTarget.message, originalTextTarget.target);
-        candidateTarget.target.set(makeHeadTailText(originalText, mid));
-
-        const candidateBody = cloneJson(body);
-        candidateBody.messages = [...systemMessages, ...candidateTurn];
-        const candidateTokensEst = await estimateMultimodalInputUsage({ body: candidateBody, modelId: config.modelId, tokenizerRepo: config.tokenizerRepo, weightProxyUrl: config.proxyUrl });
-        
-        if (candidateTokensEst.totalTokens <= budgetTokens) {
-          bestTurn = candidateTurn;
-          low = mid + 1;
-        } else {
-          high = mid - 1;
-        }
-      }
-      
-      if (!bestTurn) {
+      const originalText = targetInfo.target.get();
+      const candidateBody = cloneJson(body);
+      candidateBody.messages = [...systemMessages, ...working];
+      const baseTokensEst = await estimateMultimodalInputUsage({
+        body: candidateBody,
+        modelId: config.modelId,
+        tokenizerRepo: config.tokenizerRepo,
+        weightProxyUrl: config.proxyUrl,
+      });
+      const overheadTokens = Math.max(0, baseTokensEst.totalTokens - estimateInputTokensRough(originalText) + 1);
+      const shrunk = shrinkTextToTokenBudget(originalText, overheadTokens, budgetTokens);
+      if (shrunk === null) {
         throw new InputTokenLimitError("最新用户请求超过输入 token 限制，且没有可安全截断的文本内容。");
       }
-      survivingTurns.unshift(bestTurn);
+      targetInfo.target.set(shrunk);
+      survivingTurns.unshift(working);
       textTruncated = true;
       droppedTurns = index;
     } else {
