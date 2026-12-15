@@ -271,6 +271,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
     ctx.body = body;
     bodyWasTruncatedForInputLimit = false;
     ctx.contextCompressed = false;
+    ctx.contextCompressAttempted = false;
     lastCacheCheckKey = null;
     return true;
   };
@@ -1028,6 +1029,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
               if (
                 contextBudget.limit > 0
                 && !ctx.contextCompressed
+                && !ctx.contextCompressAttempted
+                && !controller.signal.aborted
                 && reachesCompressFill(estimatedTotalTokens, contextBudget.limit, compressFillRatio)
               ) {
                 const compressed = await compressGatewayContext({
@@ -1040,11 +1043,14 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   currentProtocol: currentAttempt.providerProtocol,
                   currentContextLimit: contextBudget.limit,
                   fillRatio: compressFillRatio,
+                  cacheScope: authCtx.userId,
+                  signal: controller.signal,
                 });
                 if (compressed.ok) {
                   body = compressed.body;
                   ctx.body = body;
                   ctx.contextCompressed = true;
+                  ctx.contextCompressAttempted = true;
                   compressedThisAttempt = true;
                   const after = await estimateMultimodalInputUsage({ body });
                   const afterTotalTokens = after.totalTokens + policyTextTokens;
@@ -1069,6 +1075,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                     code: "request.context_compressed",
                     modelId: currentAttempt.modelId,
                     compressorModelId: compressed.compressorModelId,
+                    cached: !!compressed.cached,
+                    latencyMs: compressed.latencyMs,
                     estimatedTokens: estimatedTotalTokens,
                     afterTokens: afterTotalTokens,
                     modelLimit: contextBudget.limit,
@@ -1098,17 +1106,27 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                     isContextExhausted = false;
                     clippedThisAttempt = true;
                   }
-                } else if (isContextExhausted || compressed.reason !== "nothing_to_summarize") {
-                  logAction({
-                    ...baseActionLog,
-                    level: "WARN",
-                    code: "request.context_compress_failed",
-                    modelId: currentAttempt.modelId,
-                    reason: compressed.reason,
-                    estimatedTokens: estimatedTotalTokens,
-                    modelLimit: contextBudget.limit,
-                    fillPercent: compressFillPercent,
-                  });
+                } else {
+                  if (compressed.reason !== "nothing_to_summarize") {
+                    ctx.contextCompressAttempted = true;
+                  }
+                  if (controller.signal.aborted || compressed.detail?.includes("client_aborted")) {
+                    break;
+                  }
+                  if (isContextExhausted || compressed.reason !== "nothing_to_summarize") {
+                    logAction({
+                      ...baseActionLog,
+                      level: "WARN",
+                      code: "request.context_compress_failed",
+                      modelId: currentAttempt.modelId,
+                      reason: compressed.reason,
+                      detail: compressed.detail || "-",
+                      latencyMs: compressed.latencyMs,
+                      estimatedTokens: estimatedTotalTokens,
+                      modelLimit: contextBudget.limit,
+                      fillPercent: compressFillPercent,
+                    });
+                  }
                 }
               }
 
@@ -2397,6 +2415,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             
             if (
               !ctx.contextCompressed
+              && !ctx.contextCompressAttempted
+              && !controller.signal.aborted
               && isContextOverflowResponse(responseData)
             ) {
               const currentLimit = resolveModelContextWindow(activeModelConfig).limit;
@@ -2410,11 +2430,14 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 currentProtocol: currentAttempt.providerProtocol,
                 currentContextLimit: currentLimit,
                 fillRatio: compressFillRatio,
+                cacheScope: authCtx.userId,
+                signal: controller.signal,
               });
               if (compressed.ok) {
                 body = compressed.body;
                 ctx.body = body;
                 ctx.contextCompressed = true;
+                ctx.contextCompressAttempted = true;
                 const after = await estimateMultimodalInputUsage({ body });
                 logAction({
                   ...baseActionLog,
@@ -2422,6 +2445,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   code: "request.context_compressed",
                   modelId: currentAttempt.modelId,
                   compressorModelId: compressed.compressorModelId,
+                  cached: !!compressed.cached,
+                  latencyMs: compressed.latencyMs,
                   estimatedTokens: ctx.routingRequirements?.estimatedTotalTokens ?? 0,
                   afterTokens: after.totalTokens,
                   modelLimit: currentLimit,
@@ -2434,12 +2459,17 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 attemptCount--;
                 continue;
               }
+              if (compressed.reason !== "nothing_to_summarize") {
+                ctx.contextCompressAttempted = true;
+              }
               logAction({
                 ...baseActionLog,
                 level: "WARN",
                 code: "request.context_compress_failed",
                 modelId: currentAttempt.modelId,
                 reason: compressed.reason,
+                detail: compressed.detail || "-",
+                latencyMs: compressed.latencyMs,
                 estimatedTokens: ctx.routingRequirements?.estimatedTotalTokens ?? 0,
                 modelLimit: currentLimit,
                 fillPercent: compressFillPercent,

@@ -199,6 +199,8 @@ export interface GatewayRequestContext {
   overflowHopApplied?: boolean;
   /** Older turns were summarized in place; do not compress this request again. */
   contextCompressed?: boolean;
+  /** Compression already ran for this request (succeeded or failed); avoid repeating across fallbacks. */
+  contextCompressAttempted?: boolean;
 
   // Provider Adapter State
   activeProviderAdapter?: any;

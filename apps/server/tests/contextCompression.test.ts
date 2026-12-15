@@ -8,6 +8,7 @@ import { eq } from "drizzle-orm";
 import {
   applyContextSummary,
   buildCompressorTranscript,
+  clearContextCompressionStateForTests,
   listImageParts,
   planContextCompression,
   planToolExchangeCompression,
@@ -333,10 +334,12 @@ describe("context compression gateway", () => {
 
   afterEach(() => {
     resetContextCompressConfigForTests();
+    clearContextCompressionStateForTests();
   });
 
   afterAll(async () => {
     resetContextCompressConfigForTests();
+    clearContextCompressionStateForTests();
     await fastify.close();
     vi.unstubAllGlobals();
   });
@@ -665,5 +668,183 @@ describe("context compression gateway", () => {
     expect(forwarded.messages.map((m: any) => m.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"]);
     expect(forwarded.messages[0].content).toContain(SUMMARY_MARKER);
     expect(forwarded.messages[1].tool_calls[0].id).toBe("call_4");
+  });
+
+  it("reuses exact cached summaries and incrementally merges only newly aged turns", async () => {
+    const requests: any[] = [];
+    let summaryCalls = 0;
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const reqBody = JSON.parse(String(init?.body || "{}"));
+      requests.push(reqBody);
+      if (reqBody.model === "lc-a") {
+        summaryCalls++;
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: `## Done\nSummary version ${summaryCalls}` } }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        id: "chatcmpl-cache",
+        object: "chat.completion",
+        created: Date.now(),
+        model: reqBody.model,
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const olderTurns = Array.from({ length: 6 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `cached-turn-${i} ` + "z".repeat(4500),
+    }));
+    const send = (messages: any[]) =>
+      fastify.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        payload: { model: "vis-1", stream: false, messages },
+      });
+
+    // 1) Initial turn: summarizes all 6 older messages.
+    const r1 = await send([
+      ...olderTurns,
+      { role: "user", content: "tail-a" },
+      { role: "assistant", content: "resp-a" },
+      { role: "user", content: "tail-b" },
+    ]);
+    expect(r1.statusCode).toBe(200);
+    expect(summaryCalls).toBe(1);
+    expect(requests.map((r) => r.model)).toEqual(["lc-a", "vis-1"]);
+
+    // 2) Same older prefix, continuation in tail: exact cache hit (0 summary calls).
+    requests.length = 0;
+    const r2 = await send([
+      ...olderTurns,
+      { role: "user", content: "tail-a" },
+      { role: "assistant", content: "resp-a" },
+      { role: "user", content: "tail-b-edited" },
+    ]);
+    expect(r2.statusCode).toBe(200);
+    expect(summaryCalls).toBe(1);
+    expect(requests.map((r) => r.model)).toEqual(["vis-1"]);
+    expect(requests[0].messages[0].content).toContain("Summary version 1");
+
+    // 3) One more turn ages out: incremental summary merges ONLY the new turn into Summary version 1.
+    requests.length = 0;
+    const r3 = await send([
+      ...olderTurns,
+      { role: "user", content: "tail-a-aged" },
+      { role: "assistant", content: "resp-a-aged" },
+      { role: "user", content: "tail-b" },
+      { role: "assistant", content: "resp-b" },
+      { role: "user", content: "tail-c" },
+    ]);
+    expect(r3.statusCode).toBe(200);
+    expect(summaryCalls).toBe(2);
+    expect(requests.map((r) => r.model)).toEqual(["lc-a", "vis-1"]);
+    const incPrompt = requests[0].messages[0].content as string;
+    expect(incPrompt).toContain("Existing summary:\n## Done\nSummary version 1");
+    expect(incPrompt).toContain("tail-a-aged");
+    expect(incPrompt).not.toContain("cached-turn-0");
+    expect(requests[1].messages[0].content).toContain("Summary version 2");
+  });
+
+  it("disables thinking on DashScope/OpenRouter, retries without the hint on 400, and does not repeat failed compression on fallback", async () => {
+    const origProv = (await db.select().from(schema.providers).where(eq(schema.providers.id, provId)))[0];
+    const origRoute = (await db.select().from(schema.endpointRoutes).where(eq(schema.endpointRoutes.id, "compress-route")))[0];
+
+    await db
+      .update(schema.providers)
+      .set({ openaiBaseUrl: "https://coding.dashscope.aliyuncs.com/v1" })
+      .where(eq(schema.providers.id, provId));
+    await db
+      .update(schema.endpointRoutes)
+      .set({
+        targets: JSON.stringify([
+          {
+            providerId: provId,
+            providerProtocol: "openai",
+            modelId: "vis-1",
+            weight: 100,
+            retryCount: 0,
+            strategyRoutingEnabled: true,
+            strategyRoutingRules: JSON.stringify([
+              { providerId: provId, providerProtocol: "openai", modelId: "vis-1", taskType: "general", enabled: true },
+              { providerId: provId, providerProtocol: "openai", modelId: "vis-1", taskType: "long_context", enabled: true },
+            ]),
+          },
+          {
+            providerId: provId,
+            providerProtocol: "openai",
+            modelId: "lc-a",
+            weight: 100,
+            retryCount: 0,
+            strategyRoutingEnabled: true,
+            strategyRoutingRules: JSON.stringify([
+              { providerId: provId, providerProtocol: "openai", modelId: "lc-a", taskType: "general", enabled: true },
+              { providerId: provId, providerProtocol: "openai", modelId: "lc-a", taskType: "long_context", enabled: true },
+            ]),
+          },
+        ]),
+      })
+      .where(eq(schema.endpointRoutes.id, "compress-route"));
+    await db
+      .update(schema.providerModels)
+      .set({ rawJson: JSON.stringify({ contextWindowTokens: 10000 }) })
+      .where(eq(schema.providerModels.modelId, "lc-a"));
+
+    try {
+      const seen: any[] = [];
+      let firstVis = true;
+      vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+        const reqBody = JSON.parse(String(init?.body || "{}"));
+        seen.push(reqBody);
+        const isCompress = JSON.stringify(reqBody.messages?.[0]?.content ?? "").includes("You are compacting");
+        if (isCompress) {
+          if (reqBody.enable_thinking === false) {
+            return new Response(JSON.stringify({ error: { message: "unsupported param" } }), { status: 400 });
+          }
+          if (reqBody.model === "vis-1") {
+            return new Response(JSON.stringify({ error: { message: "bad gateway" } }), { status: 502 });
+          }
+          return new Response(JSON.stringify({ error: { message: "still down" } }), { status: 503 });
+        }
+        if (reqBody.model === "vis-1" && firstVis) {
+          firstVis = false;
+          return new Response(JSON.stringify({ error: { message: "upstream 503" } }), { status: 503 });
+        }
+        return new Response(JSON.stringify({
+          id: "chatcmpl-fb",
+          object: "chat.completion",
+          created: Date.now(),
+          model: reqBody.model,
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      });
+
+      const messages = Array.from({ length: 10 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `dash-${i} ` + "q".repeat(4000),
+      }));
+      const res = await fastify.inject({
+        method: "POST",
+        url: "/v1/chat/completions",
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        payload: { model: "vis-1", stream: false, messages },
+      });
+      expect(res.statusCode).toBe(200);
+      const compressCalls = seen.filter((r) => JSON.stringify(r.messages?.[0]?.content ?? "").includes("You are compacting"));
+      // Both vis-1 and lc-a tried once (each with enable_thinking: false, then retried once without it on 400).
+      expect(compressCalls.some((r) => r.enable_thinking === false)).toBe(true);
+      expect(compressCalls.some((r) => r.enable_thinking === undefined)).toBe(true);
+      // Crucially, after vis-1 fallback to lc-a, compression is NOT attempted again.
+      const firstForwardIdx = seen.findIndex((r) => !JSON.stringify(r.messages?.[0]?.content ?? "").includes("You are compacting"));
+      const compressAfterForward = seen.slice(firstForwardIdx).filter((r) => JSON.stringify(r.messages?.[0]?.content ?? "").includes("You are compacting"));
+      expect(compressAfterForward).toHaveLength(0);
+    } finally {
+      await db.update(schema.providers).set({ openaiBaseUrl: origProv.openaiBaseUrl }).where(eq(schema.providers.id, provId));
+      await db.update(schema.endpointRoutes).set({ targets: origRoute.targets }).where(eq(schema.endpointRoutes.id, "compress-route"));
+      await db.update(schema.providerModels).set({ rawJson: null }).where(eq(schema.providerModels.modelId, "lc-a"));
+    }
   });
 });

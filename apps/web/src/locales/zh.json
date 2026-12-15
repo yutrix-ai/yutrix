@@ -38,8 +38,8 @@
         "timeout_eject": {
           "probe": "超时摘流探活 requestId={{requestId}} provider={{providerName}} model={{modelId}} ok={{ok}} status={{statusCode}} latency={{latencyMs}}ms msg={{message}}"
         },
-        "context_compressed": "上下文已自动压缩 requestId={{requestId}} model={{modelId}} compressor={{compressorModelId}} tokens={{estimatedTokens}}->{{afterTokens}} limit={{modelLimit}} fill={{fillPercent}}% olderTurns={{olderTurns}} reason={{reason}}",
-        "context_compress_failed": "上下文压缩跳过/失败 requestId={{requestId}} model={{modelId}} reason={{reason}} tokens={{estimatedTokens}} limit={{modelLimit}} fill={{fillPercent}}%",
+        "context_compressed": "上下文已自动压缩 requestId={{requestId}} model={{modelId}} compressor={{compressorModelId}} cached={{cached}} latency={{latencyMs}}ms tokens={{estimatedTokens}}->{{afterTokens}} limit={{modelLimit}} fill={{fillPercent}}% olderTurns={{olderTurns}} reason={{reason}}",
+        "context_compress_failed": "上下文压缩跳过/失败 requestId={{requestId}} model={{modelId}} reason={{reason}} detail={{detail}} latency={{latencyMs}}ms tokens={{estimatedTokens}} limit={{modelLimit}} fill={{fillPercent}}%",
         "protocol_adapted": "协议适配 (Anthropic -> OpenAI) provider={{providerName}} model={{modelId}}",
         "protocol_adapted_failed": "协议适配失败 reason={{reasonText}}",
         "timeout": "请求超时 provider={{providerName}} model={{modelId}}",

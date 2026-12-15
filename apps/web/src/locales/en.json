@@ -38,8 +38,8 @@
         "timeout_eject": {
           "probe": "Timeout eject probe requestId={{requestId}} provider={{providerName}} model={{modelId}} ok={{ok}} status={{statusCode}} latency={{latencyMs}}ms msg={{message}}"
         },
-        "context_compressed": "Context compressed requestId={{requestId}} model={{modelId}} compressor={{compressorModelId}} tokens={{estimatedTokens}}->{{afterTokens}} limit={{modelLimit}} fill={{fillPercent}}% olderTurns={{olderTurns}} reason={{reason}}",
-        "context_compress_failed": "Context compression skipped/failed requestId={{requestId}} model={{modelId}} reason={{reason}} tokens={{estimatedTokens}} limit={{modelLimit}} fill={{fillPercent}}%",
+        "context_compressed": "Context compressed requestId={{requestId}} model={{modelId}} compressor={{compressorModelId}} cached={{cached}} latency={{latencyMs}}ms tokens={{estimatedTokens}}->{{afterTokens}} limit={{modelLimit}} fill={{fillPercent}}% olderTurns={{olderTurns}} reason={{reason}}",
+        "context_compress_failed": "Context compression skipped/failed requestId={{requestId}} model={{modelId}} reason={{reason}} detail={{detail}} latency={{latencyMs}}ms tokens={{estimatedTokens}} limit={{modelLimit}} fill={{fillPercent}}%",
         "protocol_adapted": "Protocol adapted (Anthropic -> OpenAI) provider={{providerName}} model={{modelId}}",
         "protocol_adapted_failed": "Protocol adaptation failed reason={{reasonText}}",
         "timeout": "Request timeout provider={{providerName}} model={{modelId}}",

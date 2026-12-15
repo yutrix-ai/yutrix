@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import fs from "fs";
 import path from "path";
@@ -6,6 +6,7 @@ import crypto from "crypto";
 import { migrate } from "drizzle-orm/libsql/migrator";
 import { and, eq } from "drizzle-orm";
 import { isContextOverflowResponse } from "../src/routes/gateway/longContextChain";
+import { clearContextCompressionStateForTests } from "../src/routes/gateway/contextCompression";
 
 const testDbPath = "data/promptgate_test_long_context_chain.sqlite";
 process.env.DB_FILE = testDbPath;
@@ -246,7 +247,12 @@ describe("Long-context degrade chain (gateway integration)", () => {
     });
   });
 
+  afterEach(() => {
+    clearContextCompressionStateForTests();
+  });
+
   afterAll(async () => {
+    clearContextCompressionStateForTests();
     await fastify.close();
     vi.unstubAllGlobals();
   });
