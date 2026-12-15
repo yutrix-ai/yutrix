@@ -17,8 +17,8 @@
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
     "@fastify/jwt": "^10.2.9",
-    "@fastify/static": "^10.1.6",
-    "@google/genai": "^2.28.0",
+    "@fastify/static": "^10.1.12",
+    "@google/genai": "^2.32.0",
     "@libsql/client": "^0.18.0",
     "@node-rs/jieba": "^2.0.4",
     "@promptgate/shared": "workspace:*",
@@ -36,13 +36,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.12",
     "@types/node-cron": "^3.0.11",
     "@types/pg": "^8.23.1",
     "drizzle-kit": "^0.31.11",
     "pino-pretty": "^13.2.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "~6.0.3",
-    "vitest": "^5.0.4"
+    "vitest": "^5.1.2"
   }
 }
