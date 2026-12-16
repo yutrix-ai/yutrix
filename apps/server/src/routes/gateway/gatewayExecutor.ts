@@ -1043,6 +1043,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   currentProtocol: currentAttempt.providerProtocol,
                   currentContextLimit: contextBudget.limit,
                   fillRatio: compressFillRatio,
+                  policyTokens: policyTextTokens,
                   cacheScope: authCtx.userId,
                   signal: controller.signal,
                 });
@@ -1050,7 +1051,8 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   body = compressed.body;
                   ctx.body = body;
                   ctx.contextCompressed = true;
-                  ctx.contextCompressAttempted = true;
+                  // Keep false on sticky-anchor reuse so an unexpected upstream 400 overflow can tighten the tail once.
+                  ctx.contextCompressAttempted = !compressed.anchorReused;
                   compressedThisAttempt = true;
                   const after = await estimateMultimodalInputUsage({ body });
                   const afterTotalTokens = after.totalTokens + policyTextTokens;
@@ -1071,11 +1073,12 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                   }
                   logAction({
                     ...baseActionLog,
-                    level: "WARN",
-                    code: "request.context_compressed",
+                    level: compressed.cached ? "INFO" : "WARN",
+                    code: compressed.cached ? "request.context_compression_reused" : "request.context_compressed",
                     modelId: currentAttempt.modelId,
                     compressorModelId: compressed.compressorModelId,
                     cached: !!compressed.cached,
+                    anchorReused: !!compressed.anchorReused,
                     latencyMs: compressed.latencyMs,
                     estimatedTokens: estimatedTotalTokens,
                     afterTokens: afterTotalTokens,
@@ -2414,8 +2417,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
             }
             
             if (
-              !ctx.contextCompressed
-              && !ctx.contextCompressAttempted
+              !ctx.contextCompressAttempted
               && !controller.signal.aborted
               && isContextOverflowResponse(responseData)
             ) {
@@ -2430,6 +2432,7 @@ export async function executeGatewayRequest(ctx: GatewayRequestContext, controll
                 currentProtocol: currentAttempt.providerProtocol,
                 currentContextLimit: currentLimit,
                 fillRatio: compressFillRatio,
+                forceRefresh: true,
                 cacheScope: authCtx.userId,
                 signal: controller.signal,
               });

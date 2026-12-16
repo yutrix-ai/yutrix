@@ -119,6 +119,10 @@ export function renderActionLogServerLine(
     return `${timestamp} ${event.level} Context compressed requestId=${event.requestId} model=${event.modelId} compressor=${event.compressorModelId} cached=${event.cached ?? false} latency=${event.latencyMs ?? "-"}ms tokens=${event.estimatedTokens ?? "-"}->${event.afterTokens ?? "-"} limit=${event.modelLimit ?? "-"} fill=${event.fillPercent ?? "-"}% olderTurns=${event.olderTurns ?? "-"} reason=${event.reason ?? "-"}`;
   }
 
+  if (code === "request.context_compression_reused") {
+    return `${timestamp} ${event.level} Context summary reused requestId=${event.requestId} model=${event.modelId} mode=${event.anchorReused ? "anchor" : "exact"} latency=${event.latencyMs ?? "-"}ms tokens=${event.estimatedTokens ?? "-"}->${event.afterTokens ?? "-"} limit=${event.modelLimit ?? "-"} olderTurns=${event.olderTurns ?? "-"}`;
+  }
+
   if (code === "request.context_compress_failed") {
     return `${timestamp} ${event.level} Context compression skipped/failed requestId=${event.requestId} model=${event.modelId} reason=${event.reason ?? "-"} detail=${event.detail ?? "-"} latency=${event.latencyMs ?? "-"}ms tokens=${event.estimatedTokens ?? "-"} limit=${event.modelLimit ?? "-"} fill=${event.fillPercent ?? "-"}%`;
   }

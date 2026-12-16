@@ -728,7 +728,8 @@ describe("context compression gateway", () => {
     expect(requests.map((r) => r.model)).toEqual(["vis-1"]);
     expect(requests[0].messages[0].content).toContain("Summary version 1");
 
-    // 3) One more turn ages out: incremental summary merges ONLY the new turn into Summary version 1.
+    // 3) One more small turn ages out: sticky anchor reuses Summary version 1 without calling the LLM,
+    //    keeping tail-a-aged verbatim until summary + un-summarized tail climbs back to 80%.
     requests.length = 0;
     const r3 = await send([
       ...olderTurns,
@@ -739,6 +740,23 @@ describe("context compression gateway", () => {
       { role: "user", content: "tail-c" },
     ]);
     expect(r3.statusCode).toBe(200);
+    expect(summaryCalls).toBe(1);
+    expect(requests.map((r) => r.model)).toEqual(["vis-1"]);
+    expect(requests[0].messages[0].content).toContain("Summary version 1");
+    expect(JSON.stringify(requests[0].messages)).toContain("tail-a-aged");
+
+    // 4) Once the un-summarized tail grows back past 80% of the window (8000), run an incremental merge
+    //    of ONLY the new turns into Summary version 1 (not cached-turn-0).
+    requests.length = 0;
+    const r4 = await send([
+      ...olderTurns,
+      { role: "user", content: "tail-a-aged " + "m".repeat(26000) },
+      { role: "assistant", content: "resp-a-aged" },
+      { role: "user", content: "tail-b" },
+      { role: "assistant", content: "resp-b" },
+      { role: "user", content: "tail-c" },
+    ]);
+    expect(r4.statusCode).toBe(200);
     expect(summaryCalls).toBe(2);
     expect(requests.map((r) => r.model)).toEqual(["lc-a", "vis-1"]);
     const incPrompt = requests[0].messages[0].content as string;

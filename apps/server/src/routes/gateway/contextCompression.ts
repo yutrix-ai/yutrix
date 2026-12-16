@@ -48,8 +48,8 @@ const SINGLE_MSG_CHUNK_MAX_TOKENS = 1_000;
 const MAX_COMPRESSOR_CANDIDATES = 4;
 const MAX_COMPRESS_TRANSCRIPT_TOKENS = 180_000;
 const SUMMARY_CACHE_VERSION = "v1";
-const SUMMARY_CACHE_MAX_ENTRIES = 200;
-const SUMMARY_CACHE_TTL_MS = 30 * 60 * 1000;
+const SUMMARY_CACHE_MAX_ENTRIES = 500;
+const SUMMARY_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const COMPRESSOR_COOLDOWN_MS = 60 * 1000;
 const TRANSCRIPT_TRUNCATION_MARKER = "\n\n[... earlier transcript truncated to fit compressor window ...]\n\n";
 const EXISTING_SUMMARY_MARKER = "\n\nExisting summary:\n";
@@ -68,10 +68,12 @@ export function clearContextCompressionStateForTests(): void {
 function getCachedSummary(key: string): string | null {
   const entry = summaryCache.get(key);
   if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
+  const now = Date.now();
+  if (now > entry.expiresAt) {
     summaryCache.delete(key);
     return null;
   }
+  entry.expiresAt = now + SUMMARY_CACHE_TTL_MS;
   summaryCache.delete(key);
   summaryCache.set(key, entry);
   return entry.summary;
@@ -1360,7 +1362,7 @@ async function compressOversizedSingleMessage(options: {
 }
 
 export type CompressResult =
-  | { ok: true; body: any; olderTurns: number; compressorModelId: string; cached?: boolean; latencyMs: number }
+  | { ok: true; body: any; olderTurns: number; compressorModelId: string; cached?: boolean; anchorReused?: boolean; latencyMs: number }
   | { ok: false; reason: "nothing_to_summarize" | "no_compressor" | "empty_summary" | "compressor_failed"; detail?: string; latencyMs: number };
 
 export async function compressGatewayContext(options: {
@@ -1373,6 +1375,8 @@ export async function compressGatewayContext(options: {
   currentProtocol: string;
   currentContextLimit: number;
   fillRatio?: number;
+  policyTokens?: number;
+  forceRefresh?: boolean;
   cacheScope?: string;
   signal?: AbortSignal;
 }): Promise<CompressResult> {
@@ -1423,7 +1427,7 @@ export async function compressGatewayContext(options: {
   const prefixHashes = computePrefixHashes(cacheScope, plan.older);
   const fullHash = prefixHashes[prefixHashes.length - 1];
 
-  const exactCached = getCachedSummary(fullHash);
+  const exactCached = options.forceRefresh ? null : getCachedSummary(fullHash);
   if (exactCached) {
     return {
       ok: true,
@@ -1457,11 +1461,38 @@ export async function compressGatewayContext(options: {
   let messagesToSummarize = plan.older;
   for (let i = prefixHashes.length - 2; i >= 0; i--) {
     const hit = getCachedSummary(prefixHashes[i]);
-    if (hit) {
-      baseSummary = hit;
-      messagesToSummarize = plan.older.slice(i + 1);
-      break;
+    if (!hit) continue;
+    // Sticky anchor reuse: once an earlier prefix is summarized, keep appending
+    // newer turns verbatim (preserving full recent detail and upstream prompt
+    // cache) until `summary + un-summarized tail` reaches the fill threshold again.
+    if (!options.forceRefresh && options.currentContextLimit > 0) {
+      const anchorOlder = plan.older.slice(0, i + 1);
+      const anchorKept = [...plan.older.slice(i + 1), ...plan.kept];
+      if (anchorKept.length > 0 && !isToolResponseMessage(anchorKept[0])) {
+        const anchoredPlan: CompressionPlan = {
+          systemMessages: plan.systemMessages,
+          older: anchorOlder,
+          kept: anchorKept,
+          olderTurns: splitTurns(anchorOlder).length,
+        };
+        const anchoredBody = applyContextSummary(options.body, hit, anchoredPlan);
+        const anchoredUsage = await estimateMultimodalInputUsage({ body: anchoredBody });
+        if (!reachesCompressFill(anchoredUsage.totalTokens + (options.policyTokens ?? 0), options.currentContextLimit, fillRatio)) {
+          return {
+            ok: true,
+            body: anchoredBody,
+            olderTurns: anchoredPlan.olderTurns,
+            compressorModelId: "cache",
+            cached: true,
+            anchorReused: true,
+            latencyMs: elapsed(),
+          };
+        }
+      }
     }
+    baseSummary = hit;
+    messagesToSummarize = plan.older.slice(i + 1);
+    break;
   }
 
   const deadline = startedAt + COMPRESS_TOTAL_BUDGET_MS;
